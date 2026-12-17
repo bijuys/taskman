@@ -1,0 +1,18 @@
+{
+  "name": "MyTasks",
+  "short_name": "MyTasks",
+  "description": "Private single-user daily task manager, calendar heatmap, and performance growth tracker.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b1120",
+  "theme_color": "#2563eb",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
