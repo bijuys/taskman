@@ -3,12 +3,13 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "main": "dist/index.js",
   "scripts": {
     "dev": "node scripts/dev.mjs",
-    "dev:server": "tsx watch server/index.ts",
+    "dev:server": "node --watch --import tsx server/index.ts",
     "dev:client": "vite --host",
     "build": "vite build && tsc -p tsconfig.server.json",
-    "start": "node dist-server/index.js",
+    "start": "node dist/index.js",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
     "test": "node --test tests/*.test.mjs",
     "reset-password": "node scripts/reset-password.mjs"
@@ -16,6 +17,7 @@
   "dependencies": {
     "@hono/node-server": "^1.13.8",
     "@oddbird/popover-polyfill": "^0.6.1",
+    "better-sqlite3": "^11.10.0",
     "hono": "^4.7.5",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
@@ -23,6 +25,7 @@
     "temporal-polyfill": "^0.2.5"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^24.19.5",
     "@types/react": "^19.0.10",
     "@types/react-dom": "^19.0.4",

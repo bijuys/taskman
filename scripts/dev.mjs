@@ -1,14 +1,14 @@
 import { spawn } from 'node:child_process';
+import path from 'node:path';
 
-const isWin = process.platform === 'win32';
-const npmCmd = isWin ? 'npm.cmd' : 'npm';
+const viteCli = path.resolve('node_modules', 'vite', 'bin', 'vite.js');
 
-const server = spawn(npmCmd, ['run', 'dev:server'], { stdio: 'inherit', shell: false });
-const client = spawn(npmCmd, ['run', 'dev:client'], { stdio: 'inherit', shell: false });
+const server = spawn(process.execPath, ['--watch', '--import', 'tsx', 'server/index.ts'], { stdio: 'inherit' });
+const client = spawn(process.execPath, [viteCli, '--host'], { stdio: 'inherit' });
 
 function shutdown(signal) {
-  server.kill(signal);
-  client.kill(signal);
+  if (!server.killed) server.kill(signal);
+  if (!client.killed) client.kill(signal);
   process.exit(0);
 }
 

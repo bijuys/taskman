@@ -1,11 +1,11 @@
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
-import { DatabaseSync } from 'node:sqlite';
+import Database from 'better-sqlite3';
 import crypto from 'node:crypto';
 import path from 'node:path';
 
 const dbPath = process.env.MYTASKS_DB_PATH ?? path.join(process.cwd(), 'data', 'mytasks.db');
-const db = new DatabaseSync(dbPath);
+const db = new Database(dbPath);
 const owner = db.prepare('SELECT id, email FROM users WHERE id = 1').get();
 
 if (!owner) {

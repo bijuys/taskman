@@ -1,5 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
-import type { DbTask } from './db.js';
+import type { DatabaseSync, DbTask } from './db.js';
 import { addDays, daysBetween } from './date.js';
 
 const MAX_DAILY_CHAIN_GAP = 31;

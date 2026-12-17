@@ -5,7 +5,7 @@ export default defineConfig({
   plugins: [react()],
   build: {
     target: 'esnext',
-    outDir: 'dist',
+    outDir: 'dist/client',
   },
   server: {
     port: 5173,

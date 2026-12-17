@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
-import type { DbUser } from './db.js';
+import type { DatabaseSync, DbUser } from './db.js';
 
 const SESSION_TTL_DAYS = 30;
 export const SESSION_COOKIE_NAME = 'mytasks_session';

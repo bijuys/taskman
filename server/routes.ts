@@ -1,7 +1,6 @@
 import { Hono } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
-import type { DatabaseSync } from 'node:sqlite';
-import type { DbCategory, DbProject, DbTask } from './db.js';
+import type { DatabaseSync, DbCategory, DbProject, DbTask } from './db.js';
 import { seedDefaultCategories } from './db.js';
 import {
   checkLoginRateLimit,
@@ -787,8 +786,13 @@ export function createApp(db: DatabaseSync) {
   // --- Private Image Uploads & Retrieval ---
   app.post('/api/images', async (c) => {
     const userId = c.get('userId');
-    const form = await c.req.parseBody();
-    const file = form['file'];
+    let form: FormData;
+    try {
+      form = await c.req.raw.formData();
+    } catch {
+      return c.json({ error: 'Please attach an image file.' }, 400);
+    }
+    const file = form.get('file');
 
     if (!(file instanceof File)) {
       return c.json({ error: 'Please attach an image file.' }, 400);

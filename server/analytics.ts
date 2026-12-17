@@ -1,5 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
-import type { DbCategory, DbProject, DbTask } from './db.js';
+import type { DatabaseSync, DbCategory, DbProject, DbTask } from './db.js';
 import { addDays, isCompletedOnTime, startOfWeekMonday, Temporal } from './date.js';
 
 export type AnalyticsPeriod = 'day' | 'week' | 'month' | 'year';

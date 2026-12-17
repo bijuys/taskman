@@ -1,6 +1,8 @@
-import { DatabaseSync } from 'node:sqlite';
+import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
+
+export type DatabaseSync = Database.Database;
 
 export interface DbUser {
   id: number;
@@ -64,7 +66,7 @@ export function createDatabase(dbPath?: string): DatabaseSync {
     fs.mkdirSync(dir, { recursive: true });
   }
 
-  const db = new DatabaseSync(resolvedPath);
+  const db = new Database(resolvedPath);
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;

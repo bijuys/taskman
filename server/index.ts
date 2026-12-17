@@ -8,14 +8,19 @@ import { createApp } from './routes.js';
 const db = createDatabase();
 const app = createApp(db);
 
-const distDir = path.join(process.cwd(), 'dist');
-if (fs.existsSync(distDir)) {
-  app.use('/*', serveStatic({ root: './dist' }));
+const clientDist = path.join(process.cwd(), 'dist', 'client');
+const legacyDist = path.join(process.cwd(), 'dist');
+const hasClientDist = fs.existsSync(path.join(clientDist, 'index.html'));
+const staticDir = hasClientDist ? clientDist : legacyDist;
+const staticRoot = hasClientDist ? './dist/client' : './dist';
+
+if (fs.existsSync(path.join(staticDir, 'index.html'))) {
+  app.use('/*', serveStatic({ root: staticRoot }));
   app.get('*', async (c) => {
     if (c.req.path.startsWith('/api/')) {
       return c.json({ error: 'Not found.' }, 404);
     }
-    const indexHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf-8');
+    const indexHtml = fs.readFileSync(path.join(staticDir, 'index.html'), 'utf-8');
     return c.html(indexHtml);
   });
 }

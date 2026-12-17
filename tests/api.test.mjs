@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
+import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createDatabase } from '../dist-server/db.js';
-import { createApp } from '../dist-server/routes.js';
-import { addDays, getServerToday } from '../dist-server/date.js';
+import { createDatabase } from '../dist/db.js';
+import { createApp } from '../dist/routes.js';
+import { addDays, getServerToday } from '../dist/date.js';
 
 function createTestClient() {
   const db = createDatabase(':memory:');
@@ -372,7 +372,7 @@ test('Projects CRUD, category binding, optional task assignment, rollover preser
   // Legacy DB migration check (existing tasks without project_id and projects without category_id)
   const tmpFile = path.join(os.tmpdir(), `mytasks-mig-${Date.now()}.db`);
   try {
-    const legacyDb = new DatabaseSync(tmpFile);
+    const legacyDb = new Database(tmpFile);
     legacyDb.exec(`
       CREATE TABLE users (id INTEGER PRIMARY KEY CHECK (id = 1), email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE categories (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, name TEXT NOT NULL, color TEXT NOT NULL, icon TEXT NOT NULL DEFAULT 'folder', sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
