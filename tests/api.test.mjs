@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createDatabase, createDatabaseBox } from '../dist/db.js';
+import { createDatabase, createDatabaseBox, resolveDatabasePath } from '../dist/db.js';
 import { createS3ImageStorage } from '../dist/imageStorage.js';
 import { createApp } from '../dist/routes.js';
 import { addDays, getServerToday } from '../dist/date.js';
@@ -895,4 +895,29 @@ test('S3 image storage converts uploads to WebP, retains legacy SQLite reads, ex
   const delMember = await client.req(`/api/admin/users/${memberId}`, { method: 'DELETE' });
   assert.equal(delMember.status, 200);
   assert.equal(objects.has(memberAvatarRow.s3_key), false);
+});
+
+test('resolveDatabasePath handles blank env vars and directory paths safely', () => {
+  const prev = process.env.MYTASKS_DB_PATH;
+  try {
+    process.env.MYTASKS_DB_PATH = '   ';
+    assert.equal(resolveDatabasePath(), path.join(process.cwd(), 'data', 'mytasks.db'));
+
+    process.env.MYTASKS_DB_PATH = '/tmp/mytasks-dir/';
+    assert.equal(resolveDatabasePath(), path.join('/tmp/mytasks-dir/', 'mytasks.db'));
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mytasks-dbdir-'));
+    try {
+      process.env.MYTASKS_DB_PATH = tmpDir;
+      assert.equal(resolveDatabasePath(), path.join(tmpDir, 'mytasks.db'));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (prev === undefined) {
+      delete process.env.MYTASKS_DB_PATH;
+    } else {
+      process.env.MYTASKS_DB_PATH = prev;
+    }
+  }
 });

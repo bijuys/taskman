@@ -4,7 +4,41 @@ import {
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
-import sharp from 'sharp';
+
+type SharpFactory = typeof import('sharp').default;
+let sharpLoader: Promise<SharpFactory | null> | null = null;
+let warnedSharpUnavailable = false;
+
+async function getSharp(): Promise<SharpFactory | null> {
+  if (!sharpLoader) {
+    sharpLoader = import('sharp')
+      .then((mod) => {
+        const instance = (mod.default ?? mod) as unknown as SharpFactory & {
+          cache?: (enable: boolean) => void;
+          concurrency?: (threads: number) => void;
+        };
+        // Limit native libvips memory arenas/threads on constrained shared hosts.
+        try {
+          instance.cache?.(false);
+          instance.concurrency?.(1);
+        } catch {
+          // Ignore optional runtime tuning errors
+        }
+        return instance;
+      })
+      .catch((err) => {
+        if (!warnedSharpUnavailable) {
+          warnedSharpUnavailable = true;
+          console.warn(
+            '[images] sharp native module could not be loaded; keeping browser-prepared image format:',
+            err,
+          );
+        }
+        return null;
+      });
+  }
+  return sharpLoader;
+}
 
 export interface StoredImageMeta {
   storageBackend: 'sqlite' | 's3';
@@ -59,7 +93,16 @@ export async function convertBufferToWebp(
   mimeType: string,
   filename: string,
 ): Promise<{ data: Uint8Array; mimeType: string; filename: string }> {
-  const webpName = toWebpFilename(filename);
+  const safeFilename = (filename || 'image').replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 80);
+  const webpName = toWebpFilename(safeFilename);
+  const sharp = await getSharp();
+  if (!sharp) {
+    return {
+      data: bytes,
+      mimeType,
+      filename: mimeType === 'image/webp' ? webpName : safeFilename,
+    };
+  }
   try {
     const webpBuffer = await sharp(Buffer.from(bytes), {
       animated: mimeType === 'image/gif' || mimeType === 'image/webp',
@@ -81,7 +124,7 @@ export async function convertBufferToWebp(
       return {
         data: bytes,
         mimeType,
-        filename: (filename || 'image').replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 80),
+        filename: safeFilename,
       };
     }
     throw new Error('Could not decode or convert image to WebP.', { cause: err });
@@ -149,6 +192,19 @@ export function createAwsS3Transport(config: {
   };
 }
 
+function extensionForMime(mimeType: string): string {
+  switch (mimeType) {
+    case 'image/webp':
+      return 'webp';
+    case 'image/png':
+      return 'png';
+    case 'image/gif':
+      return 'gif';
+    default:
+      return 'jpg';
+  }
+}
+
 export function createS3ImageStorage(options: {
   bucket: string;
   prefix?: string;
@@ -162,20 +218,20 @@ export function createS3ImageStorage(options: {
     async saveImage({ userId, imageId, bytes, mimeType, filename }) {
       const converted = await convertBufferToWebp(bytes, mimeType, filename);
       const keyPrefix = prefix ? `${prefix}/` : '';
-      const s3Key = `${keyPrefix}users/${userId}/${imageId}.webp`;
+      const s3Key = `${keyPrefix}users/${userId}/${imageId}.${extensionForMime(converted.mimeType)}`;
 
       await options.transport.putObject({
         bucket: options.bucket,
         key: s3Key,
         body: converted.data,
-        contentType: 'image/webp',
+        contentType: converted.mimeType,
         cacheControl: 'private, max-age=31536000, immutable',
       });
 
       return {
         storageBackend: 's3',
         s3Key,
-        mimeType: 'image/webp',
+        mimeType: converted.mimeType,
         filename: converted.filename,
         data: new Uint8Array(0),
         sizeBytes: converted.data.byteLength,

@@ -43,19 +43,23 @@ function loadDotEnvIfPresent(): void {
 }
 
 function configureSystemTlsCertificates(): void {
-  const tlsWithCa = tls as typeof tls & {
-    getCACertificates?: (type?: 'default' | 'system' | 'extra' | 'bundled') => string[];
-    setDefaultCACertificates?: (certs: string[]) => void;
-  };
-  if (
-    typeof tlsWithCa.getCACertificates === 'function' &&
-    typeof tlsWithCa.setDefaultCACertificates === 'function'
-  ) {
-    const merged = new Set([
-      ...tlsWithCa.getCACertificates('default'),
-      ...tlsWithCa.getCACertificates('system'),
-    ]);
-    tlsWithCa.setDefaultCACertificates([...merged]);
+  try {
+    const tlsWithCa = tls as typeof tls & {
+      getCACertificates?: (type?: 'default' | 'system' | 'extra' | 'bundled') => string[];
+      setDefaultCACertificates?: (certs: string[]) => void;
+    };
+    if (
+      typeof tlsWithCa.getCACertificates === 'function' &&
+      typeof tlsWithCa.setDefaultCACertificates === 'function'
+    ) {
+      const merged = new Set([
+        ...tlsWithCa.getCACertificates('default'),
+        ...tlsWithCa.getCACertificates('system'),
+      ]);
+      tlsWithCa.setDefaultCACertificates([...merged]);
+    }
+  } catch {
+    // Ignore on platforms where modifying default CA certificates is unsupported
   }
 }
 
@@ -119,9 +123,13 @@ if (fs.existsSync(path.join(staticDir, 'index.html'))) {
   });
 }
 
-const port = Number(process.env.PORT ?? 3000);
-const hostname = process.env.HOST ?? '0.0.0.0';
+const rawPort = process.env.PORT?.trim();
+const parsedPort = rawPort ? Number(rawPort) : 3000;
+const port = Number.isInteger(parsedPort) && parsedPort > 0 ? parsedPort : 3000;
+const hostname = process.env.HOST?.trim() || '0.0.0.0';
 
 serve({ fetch: app.fetch, port, hostname }, (info) => {
-  console.log(`MyTasks server listening on http://localhost:${info.port} (network: 0.0.0.0:${info.port})`);
+  console.log(
+    `MyTasks server listening on http://localhost:${info.port} (network: ${hostname}:${info.port})`,
+  );
 });

@@ -86,18 +86,58 @@ export interface DbTask {
 }
 
 export function resolveDatabasePath(dbPath?: string): string {
-  return dbPath ?? process.env.MYTASKS_DB_PATH ?? path.join(process.cwd(), 'data', 'mytasks.db');
+  const explicit = dbPath?.trim();
+  const envVal = process.env.MYTASKS_DB_PATH?.trim();
+  const raw = explicit || envVal || path.join(process.cwd(), 'data', 'mytasks.db');
+  if (raw === ':memory:') return ':memory:';
+  if (raw.endsWith('/') || raw.endsWith('\\')) {
+    return path.join(raw, 'mytasks.db');
+  }
+  try {
+    if (fs.existsSync(raw) && fs.statSync(raw).isDirectory()) {
+      return path.join(raw, 'mytasks.db');
+    }
+  } catch {
+    // Directory/file stat errors are handled when opening SQLite below.
+  }
+  return raw;
+}
+
+function openSqliteConnection(resolvedPath: string, allowEnvFallback: boolean): DatabaseSync {
+  if (resolvedPath === ':memory:') {
+    return new Database(':memory:');
+  }
+  try {
+    fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+    return new Database(resolvedPath);
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    const fallbackPath = path.join(process.cwd(), 'data', 'mytasks.db');
+    if (
+      allowEnvFallback &&
+      path.resolve(resolvedPath) !== path.resolve(fallbackPath) &&
+      (code === 'EACCES' ||
+        code === 'EPERM' ||
+        code === 'EROFS' ||
+        code === 'ENOENT' ||
+        code === 'SQLITE_CANTOPEN')
+    ) {
+      console.error(
+        `[MyTasks] Cannot open MYTASKS_DB_PATH="${resolvedPath}" (${code || 'error'}); falling back to "${fallbackPath}".`,
+      );
+      fs.mkdirSync(path.dirname(fallbackPath), { recursive: true });
+      return new Database(fallbackPath);
+    }
+    throw err;
+  }
 }
 
 export function createDatabase(dbPath?: string): DatabaseSync {
   const resolvedPath = resolveDatabasePath(dbPath);
-
-  if (resolvedPath !== ':memory:') {
-    const dir = path.dirname(resolvedPath);
-    fs.mkdirSync(dir, { recursive: true });
-  }
-
-  const db = new Database(resolvedPath);
+  const db = openSqliteConnection(resolvedPath, dbPath === undefined);
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
@@ -318,9 +358,10 @@ export function createDatabase(dbPath?: string): DatabaseSync {
 }
 
 export function createDatabaseBox(dbPath?: string): DatabaseBox {
+  const db = createDatabase(dbPath);
   const resolved = resolveDatabasePath(dbPath);
-  const db = createDatabase(resolved);
-  return { db, dbPath: resolved };
+  const activePath = resolved === ':memory:' ? ':memory:' : db.name || resolved;
+  return { db, dbPath: activePath };
 }
 
 export function seedDefaultCategories(db: DatabaseSync, userId: number): void {
