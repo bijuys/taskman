@@ -1,12 +1,18 @@
 import {
+  AlertTriangle,
   BarChart3,
   CalendarDays,
+  Check,
   CheckSquare,
+  CloudUpload,
   FolderKanban,
   LogOut,
   Plus,
+  RefreshCw,
   Settings,
+  WifiOff,
 } from 'lucide-react';
+import type { SyncStatus } from '../offline/sync';
 
 export type ActiveTab = 'tasks' | 'calendar' | 'analytics' | 'categories' | 'settings';
 
@@ -16,6 +22,9 @@ interface NavShellProps {
   onQuickAddTask: () => void;
   onLogout: () => void;
   userEmail: string;
+  syncStatus: SyncStatus;
+  onSyncNow: () => void;
+  onOpenSyncSettings: () => void;
 }
 
 const NAV_ITEMS: Array<{ id: ActiveTab; label: string; shortLabel: string; icon: typeof CheckSquare }> = [
@@ -26,12 +35,97 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; shortLabel: string; icon:
   { id: 'settings', label: 'Security & App', shortLabel: 'Settings', icon: Settings },
 ];
 
+function SyncStatusPill({
+  syncStatus,
+  onSyncNow,
+  onOpenSyncSettings,
+  compact = false,
+}: {
+  syncStatus: SyncStatus;
+  onSyncNow: () => void;
+  onOpenSyncSettings: () => void;
+  compact?: boolean;
+}) {
+  const { online, syncing, pendingCount, errors } = syncStatus;
+
+  if (!online) {
+    return (
+      <button
+        type="button"
+        className={`sync-pill is-offline ${compact ? 'is-compact' : ''}`}
+        onClick={onOpenSyncSettings}
+        title={
+          pendingCount > 0
+            ? `Offline with ${pendingCount} pending change${pendingCount === 1 ? '' : 's'} queued for sync`
+            : 'Working offline from cached data'
+        }
+      >
+        <WifiOff size={14} aria-hidden="true" />
+        <span>{pendingCount > 0 ? `Offline · ${pendingCount}` : 'Offline'}</span>
+      </button>
+    );
+  }
+
+  if (syncing) {
+    return (
+      <span className={`sync-pill is-syncing ${compact ? 'is-compact' : ''}`} aria-live="polite">
+        <RefreshCw size={14} className="spin-icon" aria-hidden="true" />
+        <span>Syncing…</span>
+      </span>
+    );
+  }
+
+  if (pendingCount > 0) {
+    return (
+      <button
+        type="button"
+        className={`sync-pill is-pending ${compact ? 'is-compact' : ''}`}
+        onClick={onSyncNow}
+        title="Tap to sync pending offline changes now"
+      >
+        <CloudUpload size={14} aria-hidden="true" />
+        <span>{compact ? `Sync ${pendingCount}` : `Sync ${pendingCount} pending`}</span>
+      </button>
+    );
+  }
+
+  if (errors.length > 0) {
+    return (
+      <button
+        type="button"
+        className={`sync-pill is-error ${compact ? 'is-compact' : ''}`}
+        onClick={onOpenSyncSettings}
+        title="Some offline changes could not sync — view details"
+      >
+        <AlertTriangle size={14} aria-hidden="true" />
+        <span>Sync issue</span>
+      </button>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className={`sync-pill is-synced ${compact ? 'is-compact' : ''}`}
+      onClick={onSyncNow}
+      title="Connected and synced — tap to refresh from server"
+      aria-label="Connected and synced, refresh from server"
+    >
+      <Check size={14} aria-hidden="true" />
+      <span>Synced</span>
+    </button>
+  );
+}
+
 export function NavShell({
   activeTab,
   onChangeTab,
   onQuickAddTask,
   onLogout,
   userEmail,
+  syncStatus,
+  onSyncNow,
+  onOpenSyncSettings,
 }: NavShellProps) {
   return (
     <>
@@ -42,10 +136,19 @@ export function NavShell({
           </div>
           <span>MyTasks</span>
         </div>
-        <button type="button" className="btn btn-primary btn-sm" onClick={onQuickAddTask}>
-          <Plus size={16} aria-hidden="true" />
-          <span>New Task</span>
-        </button>
+
+        <div className="mobile-topbar-actions">
+          <SyncStatusPill
+            syncStatus={syncStatus}
+            onSyncNow={onSyncNow}
+            onOpenSyncSettings={onOpenSyncSettings}
+            compact
+          />
+          <button type="button" className="btn btn-primary btn-sm" onClick={onQuickAddTask}>
+            <Plus size={16} aria-hidden="true" />
+            <span>New</span>
+          </button>
+        </div>
       </header>
 
       <aside className="desktop-sidebar">
@@ -87,6 +190,11 @@ export function NavShell({
         </nav>
 
         <div className="sidebar-footer">
+          <SyncStatusPill
+            syncStatus={syncStatus}
+            onSyncNow={onSyncNow}
+            onOpenSyncSettings={onOpenSyncSettings}
+          />
           <div className="sidebar-user-email" title={userEmail}>
             {userEmail}
           </div>

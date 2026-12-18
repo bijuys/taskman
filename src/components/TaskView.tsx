@@ -17,6 +17,7 @@ import {
   Undo2,
 } from 'lucide-react';
 import { api, ApiError } from '../api';
+import { useOfflineImageUrl } from '../hooks/useOfflineImageUrl';
 import type { Category, DayTasksResponse, Priority, Project, Task } from '../types';
 import { attachLightDismissFallback, closeDialogAnimated } from '../utils/dialog';
 import {
@@ -77,6 +78,7 @@ function TaskRow({
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const checkboxId = useId();
   const noteId = useId();
+  const resolvedImageUrl = useOfflineImageUrl(task.imageUrl);
 
   useEffect(() => {
     setNoteDraft(task.completionNote);
@@ -231,19 +233,23 @@ function TaskRow({
         {task.description ? <p className="task-desc">{task.description}</p> : null}
 
         {task.imageUrl ? (
-          <button
-            type="button"
-            className="task-thumb-btn"
-            aria-label={`View attached image for ${task.title}`}
-            onClick={() => onPreviewImage(task.imageUrl!, task.title)}
-          >
-            <img
-              src={task.imageUrl}
-              alt={`Attachment for ${task.title}`}
-              className="task-thumb-img"
-              loading="lazy"
-            />
-          </button>
+          resolvedImageUrl ? (
+            <button
+              type="button"
+              className="task-thumb-btn"
+              aria-label={`View attached image for ${task.title}`}
+              onClick={() => onPreviewImage(task.imageUrl!, task.title)}
+            >
+              <img
+                src={resolvedImageUrl}
+                alt={`Attachment for ${task.title}`}
+                className="task-thumb-img"
+                loading="lazy"
+              />
+            </button>
+          ) : (
+            <span className="badge badge-neutral">Image cached on server (connect to view)</span>
+          )
         ) : null}
 
         {!noteOpen ? (
@@ -267,7 +273,6 @@ function TaskRow({
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
-                  style={{ minBlockSize: 28, paddingInline: '0.5rem' }}
                   onClick={() => setNoteOpen(false)}
                 >
                   Hide

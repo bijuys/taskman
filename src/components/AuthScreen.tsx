@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { CheckSquare, Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
+import { CheckSquare, Eye, EyeOff, Lock, ShieldCheck, WifiOff } from 'lucide-react';
 import { api, ApiError } from '../api';
+import { useSyncStatus } from '../offline/sync';
 import type { UserAccount } from '../types';
 import { initAccessibleValidation } from '../utils/validation';
 
@@ -16,6 +17,7 @@ export function AuthScreen({ initialized, onAuthenticated }: AuthScreenProps) {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const syncStatus = useSyncStatus();
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -75,6 +77,13 @@ export function AuthScreen({ initialized, onAuthenticated }: AuthScreenProps) {
             <span>
               Single-user private mode: set your email and password once. You can change your password anytime inside your private area.
             </span>
+          </div>
+        ) : null}
+
+        {!syncStatus.online ? (
+          <div className="alert-banner alert-danger" role="status" style={{ marginTop: '0.875rem' }}>
+            <WifiOff size={17} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>You are currently offline. Connect to your server to sign in on this device.</span>
           </div>
         ) : null}
 

@@ -1,5 +1,15 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { api, setUnauthorizedHandler } from './api';
+import { clearAllOfflineData } from './offline/db';
+import {
+  initSyncListeners,
+  onSyncCompleted,
+  pullServerSnapshot,
+  refreshSyncMetadata,
+  syncNow,
+  useSyncStatus,
+} from './offline/sync';
+import { attachLightDismissFallback, closeDialogAnimated } from './utils/dialog';
 import { initAccessibleValidation } from './utils/validation';
 import type {
   AuthStatus,
@@ -32,6 +42,8 @@ const TAB_TITLES: Record<ActiveTab, string> = {
   settings: 'Security & Settings | MyTasks',
 };
 
+const VALID_TABS = new Set<ActiveTab>(['tasks', 'calendar', 'analytics', 'categories', 'settings']);
+
 function readInitialThemePreference(): ThemePreference {
   try {
     const val = localStorage.getItem('color-scheme');
@@ -61,9 +73,15 @@ export function App() {
   const [editingTask, setEditingTask] = useState<Task | null>(null);
   const [reschedulingTask, setReschedulingTask] = useState<Task | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ url: string; title: string } | null>(null);
+  const [confirmOfflineLogoutOpen, setConfirmOfflineLogoutOpen] = useState(false);
+  const logoutConfirmDialogRef = useRef<HTMLDialogElement>(null);
+  const logoutConfirmTitleId = useId();
 
-  // Notifications
+  // Notifications & Sync
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const syncStatus = useSyncStatus();
+  const prevOnlineRef = useRef<boolean>(syncStatus.online);
+  const shortcutHandledRef = useRef(false);
 
   // Theme state
   const [themePref, setThemePref] = useState<ThemePreference>(() => readInitialThemePreference());
@@ -92,6 +110,8 @@ export function App() {
     };
   }, []);
 
+  useEffect(() => initSyncListeners(), []);
+
   const handleChangeTheme = useCallback((pref: ThemePreference) => {
     setThemePref(pref);
     const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
@@ -108,7 +128,6 @@ export function App() {
 
   const notify = useCallback(
     (message: string, action?: { label: string; run: () => void }, tone: ToastItem['tone'] = 'info') => {
-      // Avoid background toast spam while a blocking modal dialog is open
       if (document.querySelector('dialog[open]')) {
         return;
       }
@@ -131,6 +150,7 @@ export function App() {
   }, []);
 
   const lockWorkspace = useCallback(() => {
+    void clearAllOfflineData().then(() => refreshSyncMetadata());
     setAuth((prev) => ({
       initialized: prev?.initialized ?? true,
       authenticated: false,
@@ -143,6 +163,7 @@ export function App() {
     setTaskModalOpen(false);
     setReschedulingTask(null);
     setLightboxImage(null);
+    setConfirmOfflineLogoutOpen(false);
   }, []);
 
   useEffect(() => {
@@ -166,6 +187,59 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (!auth?.authenticated) return;
+    void syncNow({ pullSnapshot: true, notify: false }).then(() => {
+      setRefreshTrigger((prev) => prev + 1);
+    });
+  }, [auth?.authenticated]);
+
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    return onSyncCompleted(({ synced, fromBackground }) => {
+      setRefreshTrigger((prev) => prev + 1);
+      if (synced > 0) {
+        notify(
+          fromBackground
+            ? `Background sync finished (${synced} change${synced === 1 ? '' : 's'}).`
+            : `Synced ${synced} offline change${synced === 1 ? '' : 's'} with server.`,
+        );
+      }
+    });
+  }, [auth?.authenticated, notify]);
+
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    const wasOnline = prevOnlineRef.current;
+    prevOnlineRef.current = syncStatus.online;
+    if (wasOnline && !syncStatus.online) {
+      notify('You are offline. Changes will be saved locally and synced automatically.');
+    }
+  }, [auth?.authenticated, syncStatus.online, notify]);
+
+  useEffect(() => {
+    if (!auth?.authenticated || shortcutHandledRef.current) return;
+    shortcutHandledRef.current = true;
+    const params = new URLSearchParams(window.location.search);
+    const tabParam = params.get('tab') as ActiveTab | null;
+    const actionParam = params.get('action');
+
+    if (tabParam && VALID_TABS.has(tabParam)) {
+      setActiveTab(tabParam);
+    }
+    if (actionParam === 'new-task') {
+      const today = todayPlainDateString();
+      setActiveTab('tasks');
+      setSelectedDate(today);
+      setEditingTask(null);
+      setTaskModalDefaultDate(today);
+      setTaskModalOpen(true);
+    }
+    if (tabParam || actionParam) {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+  }, [auth?.authenticated]);
+
+  useEffect(() => {
     if (!auth) {
       document.title = 'MyTasks';
     } else if (!auth.authenticated) {
@@ -174,6 +248,39 @@ export function App() {
       document.title = TAB_TITLES[activeTab];
     }
   }, [auth, activeTab]);
+
+  useEffect(() => {
+    const dialog = logoutConfirmDialogRef.current;
+    if (!dialog) return;
+    if (confirmOfflineLogoutOpen && !dialog.open) {
+      dialog.showModal();
+    } else if (!confirmOfflineLogoutOpen && dialog.open) {
+      void closeDialogAnimated(dialog);
+    }
+  }, [confirmOfflineLogoutOpen]);
+
+  useEffect(() => {
+    const dialog = logoutConfirmDialogRef.current;
+    if (!dialog) return;
+    const handleCancel = (e: Event) => {
+      e.preventDefault();
+      void closeDialogAnimated(dialog).then(() => setConfirmOfflineLogoutOpen(false));
+    };
+    const cleanup = attachLightDismissFallback(dialog, () => {
+      void closeDialogAnimated(dialog).then(() => setConfirmOfflineLogoutOpen(false));
+    });
+    const handleClose = () => {
+      dialog.returnValue = '';
+      if (confirmOfflineLogoutOpen) setConfirmOfflineLogoutOpen(false);
+    };
+    dialog.addEventListener('cancel', handleCancel);
+    dialog.addEventListener('close', handleClose);
+    return () => {
+      dialog.removeEventListener('cancel', handleCancel);
+      dialog.removeEventListener('close', handleClose);
+      cleanup();
+    };
+  }, [confirmOfflineLogoutOpen]);
 
   const loadOrganization = useCallback(async () => {
     const [catRes, projRes] = await Promise.all([api.getCategories(), api.getProjects()]);
@@ -211,13 +318,36 @@ export function App() {
     setActiveMonth(today.slice(0, 7));
     setActiveTab('tasks');
     setAuth({ initialized: true, authenticated: true, user });
+    void pullServerSnapshot().then(() => triggerGlobalRefresh());
   };
 
-  const handleLogout = async () => {
+  const performLogout = async () => {
     try {
       await api.logout();
     } finally {
       lockWorkspace();
+    }
+  };
+
+  const requestLogout = () => {
+    if (syncStatus.pendingCount > 0) {
+      setConfirmOfflineLogoutOpen(true);
+      return;
+    }
+    void performLogout();
+  };
+
+  const handleManualSync = async () => {
+    const result = await api.syncNow();
+    if (result.skippedOffline) {
+      notify('Still offline. Changes remain queued locally.');
+      return;
+    }
+    triggerGlobalRefresh();
+    if (result.synced > 0) {
+      notify(`Synced ${result.synced} offline change${result.synced === 1 ? '' : 's'}.`);
+    } else if (result.remaining === 0) {
+      notify('Up to date with server.');
     }
   };
 
@@ -252,8 +382,11 @@ export function App() {
         activeTab={activeTab}
         onChangeTab={setActiveTab}
         onQuickAddTask={() => openNewTaskModal(selectedDate)}
-        onLogout={handleLogout}
+        onLogout={requestLogout}
         userEmail={auth.user.email}
+        syncStatus={syncStatus}
+        onSyncNow={() => void handleManualSync()}
+        onOpenSyncSettings={() => setActiveTab('settings')}
       />
 
       <main id="main-content" className="app-main" tabIndex={-1}>
@@ -309,11 +442,13 @@ export function App() {
               user={auth.user}
               themePreference={themePref}
               systemScheme={systemScheme}
+              syncStatus={syncStatus}
+              onSyncNow={() => void handleManualSync()}
               onChangeTheme={handleChangeTheme}
               onUserUpdated={(updatedUser) =>
                 setAuth((prev) => (prev ? { ...prev, user: updatedUser } : prev))
               }
-              onLogout={handleLogout}
+              onLogout={requestLogout}
               onLoggedOutAll={lockWorkspace}
               onNotify={(msg) => notify(msg)}
             />
@@ -366,6 +501,42 @@ export function App() {
         title={lightboxImage?.title ?? ''}
         onClose={() => setLightboxImage(null)}
       />
+
+      <dialog ref={logoutConfirmDialogRef} aria-labelledby={logoutConfirmTitleId} closedby="any">
+        <div className="dialog-header">
+          <h1 id={logoutConfirmTitleId} className="dialog-title">
+            Unsynced offline changes
+          </h1>
+        </div>
+        <div className="dialog-body">
+          <p style={{ margin: 0 }}>
+            You have {syncStatus.pendingCount} pending offline change{syncStatus.pendingCount === 1 ? '' : 's'} not yet sent to the server. Signing out clears local offline storage on this device.
+          </p>
+        </div>
+        <div className="dialog-footer">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            autoFocus
+            onClick={() =>
+              void closeDialogAnimated(logoutConfirmDialogRef.current).then(() =>
+                setConfirmOfflineLogoutOpen(false),
+              )
+            }
+          >
+            Stay Signed In
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            onClick={() =>
+              void closeDialogAnimated(logoutConfirmDialogRef.current).then(() => performLogout())
+            }
+          >
+            Discard &amp; Sign Out
+          </button>
+        </div>
+      </dialog>
 
       <ToastRegion toasts={toasts} onDismiss={dismissToast} />
     </div>

@@ -392,3 +392,76 @@ test('Projects CRUD, category binding, optional task assignment, rollover preser
     fs.rmSync(tmpFile, { force: true });
   }
 });
+
+test('Offline sync snapshot and idempotent client UUID creation', async () => {
+  const client = createTestClient();
+  await client.req('/api/auth/setup', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'sync@mytasks.local', password: 'StrongPassword!1' }),
+  });
+
+  const catId = crypto.randomUUID();
+  const catPayload = { id: catId, name: 'Offline Sync', color: '#059669', icon: 'folder' };
+  const cat1 = await client.req('/api/categories', { method: 'POST', body: JSON.stringify(catPayload) });
+  assert.equal(cat1.status, 201);
+  assert.equal(cat1.json.category.id, catId);
+
+  // Replaying same category creation with identical client UUID must be idempotent
+  const cat2 = await client.req('/api/categories', { method: 'POST', body: JSON.stringify(catPayload) });
+  assert.equal(cat2.status, 200);
+  assert.equal(cat2.json.category.id, catId);
+
+  const projId = crypto.randomUUID();
+  const projPayload = { id: projId, name: 'Mobile PWA', color: '#2563eb', categoryId: catId };
+  const proj1 = await client.req('/api/projects', { method: 'POST', body: JSON.stringify(projPayload) });
+  assert.equal(proj1.status, 201);
+  assert.equal(proj1.json.project.id, projId);
+
+  const proj2 = await client.req('/api/projects', { method: 'POST', body: JSON.stringify(projPayload) });
+  assert.equal(proj2.status, 200);
+  assert.equal(proj2.json.project.id, projId);
+
+  const imgId = crypto.randomUUID();
+  const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
+  const form1 = new FormData();
+  form1.append('id', imgId);
+  form1.append('file', new File([pngBytes], 'offline.png', { type: 'image/png' }));
+  const img1 = await client.req('/api/images', { method: 'POST', body: form1 });
+  assert.equal(img1.status, 201);
+  assert.equal(img1.json.imageId, imgId);
+
+  const form2 = new FormData();
+  form2.append('id', imgId);
+  form2.append('file', new File([pngBytes], 'offline.png', { type: 'image/png' }));
+  const img2 = await client.req('/api/images', { method: 'POST', body: form2 });
+  assert.equal(img2.status, 200);
+  assert.equal(img2.json.imageId, imgId);
+
+  const today = getServerToday();
+  const taskId = crypto.randomUUID();
+  const taskPayload = {
+    id: taskId,
+    title: 'Offline queued task',
+    description: 'Created without internet',
+    imageId: imgId,
+    scheduledDate: today,
+    priority: 'high',
+    projectId: projId,
+    autoRollover: true,
+  };
+  const task1 = await client.req('/api/tasks', { method: 'POST', body: JSON.stringify(taskPayload) });
+  assert.equal(task1.status, 201);
+  assert.equal(task1.json.task.id, taskId);
+  assert.equal(task1.json.task.categoryId, catId);
+
+  const task2 = await client.req('/api/tasks', { method: 'POST', body: JSON.stringify(taskPayload) });
+  assert.equal(task2.status, 200);
+  assert.equal(task2.json.task.id, taskId);
+
+  const snapshot = await client.req('/api/sync/snapshot');
+  assert.equal(snapshot.status, 200);
+  assert.equal(snapshot.json.today, today);
+  assert.ok(snapshot.json.categories.some((c) => c.id === catId));
+  assert.ok(snapshot.json.projects.some((p) => p.id === projId));
+  assert.equal(snapshot.json.tasks.filter((t) => t.id === taskId).length, 1);
+});

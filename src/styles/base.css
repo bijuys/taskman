@@ -12,12 +12,35 @@ html {
   color: var(--text-primary);
 }
 
+@media (max-width: 899px) {
+  html {
+    scroll-padding-top: calc(4.25rem + env(safe-area-inset-top, 0px));
+    scroll-padding-bottom: calc(5rem + env(safe-area-inset-bottom, 0px));
+  }
+}
+
 body {
   margin: 0;
   min-block-size: 100dvh;
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   font-synthesis-weight: none;
+  overflow-wrap: break-word;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+p,
+li {
+  text-wrap: pretty;
+}
+
+:where(a, code) {
+  overflow-wrap: anywhere;
 }
 
 img,
@@ -43,6 +66,7 @@ textarea {
 
 button {
   cursor: pointer;
+  touch-action: manipulation;
 }
 
 :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {

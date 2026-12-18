@@ -15,11 +15,23 @@ const staticDir = hasClientDist ? clientDist : legacyDist;
 const staticRoot = hasClientDist ? './dist/client' : './dist';
 
 if (fs.existsSync(path.join(staticDir, 'index.html'))) {
+  app.use('/*', async (c, next) => {
+    await next();
+    if (c.req.path.startsWith('/api/')) return;
+    if (c.req.path === '/sw.js' || c.req.path === '/' || c.req.path === '/index.html') {
+      c.header('Cache-Control', 'no-cache');
+    } else if (c.req.path.startsWith('/assets/')) {
+      c.header('Cache-Control', 'public, max-age=31536000, immutable');
+    } else if (c.req.path === '/manifest.webmanifest') {
+      c.header('Cache-Control', 'public, max-age=3600');
+    }
+  });
   app.use('/*', serveStatic({ root: staticRoot }));
   app.get('*', async (c) => {
     if (c.req.path.startsWith('/api/')) {
       return c.json({ error: 'Not found.' }, 404);
     }
+    c.header('Cache-Control', 'no-cache');
     const indexHtml = fs.readFileSync(path.join(staticDir, 'index.html'), 'utf-8');
     return c.html(indexHtml);
   });

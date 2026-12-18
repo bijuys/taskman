@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef } from 'react';
 import { X } from 'lucide-react';
+import { useOfflineImageUrl } from '../hooks/useOfflineImageUrl';
 import { attachLightDismissFallback, closeDialogAnimated } from '../utils/dialog';
 
 interface ImageLightboxProps {
@@ -11,6 +12,7 @@ interface ImageLightboxProps {
 export function ImageLightbox({ imageUrl, title, onClose }: ImageLightboxProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const headingId = useId();
+  const resolvedUrl = useOfflineImageUrl(imageUrl);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -62,12 +64,14 @@ export function ImageLightbox({ imageUrl, title, onClose }: ImageLightboxProps) 
         </button>
       </div>
       <div className="dialog-body" style={{ alignItems: 'center' }}>
-        {imageUrl ? (
+        {resolvedUrl ? (
           <img
-            src={imageUrl}
+            src={resolvedUrl}
             alt={`Attachment for ${title}`}
             style={{ maxBlockSize: '70dvh', inlineSize: 'auto', borderRadius: 12 }}
           />
+        ) : imageUrl ? (
+          <p className="field-hint">This attachment is stored on the server. Connect to view it.</p>
         ) : null}
       </div>
     </dialog>

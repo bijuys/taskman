@@ -39,6 +39,13 @@ const VALID_PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
 const VALID_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function parseClientUuid(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return UUID_RE.test(trimmed) ? trimmed.toLowerCase() : null;
+}
 
 function isHttpsRequest(url: string, xForwardedProto?: string): boolean {
   if (xForwardedProto) {
@@ -124,6 +131,79 @@ function cleanupOrphanImage(db: DatabaseSync, userId: number, imageId: string | 
   if (row.cnt === 0) {
     db.prepare('DELETE FROM images WHERE id = ? AND user_id = ?').run(imageId, userId);
   }
+}
+
+function listCategories(db: DatabaseSync, userId: number) {
+  const rows = db
+    .prepare(
+      `SELECT
+         c.*,
+         COUNT(t.id) AS total_count,
+         COALESCE(SUM(CASE WHEN t.status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count
+       FROM categories c
+       LEFT JOIN tasks t ON t.category_id = c.id AND t.user_id = c.user_id
+       WHERE c.user_id = ?
+       GROUP BY c.id
+       ORDER BY c.sort_order ASC, lower(c.name) ASC`,
+    )
+    .all(userId) as unknown as Array<DbCategory & { total_count: number; pending_count: number }>;
+
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    color: r.color,
+    icon: r.icon,
+    sortOrder: r.sort_order,
+    totalCount: r.total_count,
+    pendingCount: r.pending_count,
+  }));
+}
+
+function listProjects(db: DatabaseSync, userId: number) {
+  const rows = db
+    .prepare(
+      `SELECT
+         p.*,
+         c.name AS category_name,
+         c.color AS category_color,
+         c.icon AS category_icon,
+         COUNT(t.id) AS total_count,
+         COALESCE(SUM(CASE WHEN t.status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count
+       FROM projects p
+       LEFT JOIN categories c ON c.id = p.category_id
+       LEFT JOIN tasks t ON t.project_id = p.id AND t.user_id = p.user_id
+       WHERE p.user_id = ?
+       GROUP BY p.id
+       ORDER BY p.sort_order ASC, lower(p.name) ASC`,
+    )
+    .all(userId) as unknown as Array<
+    DbProject & {
+      category_name: string | null;
+      category_color: string | null;
+      category_icon: string | null;
+      total_count: number;
+      pending_count: number;
+    }
+  >;
+
+  return rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    color: r.color,
+    description: r.description,
+    categoryId: r.category_id,
+    category: r.category_id
+      ? {
+          id: r.category_id,
+          name: r.category_name ?? 'Category',
+          color: r.category_color ?? '#64748b',
+          icon: r.category_icon ?? 'folder',
+        }
+      : null,
+    sortOrder: r.sort_order,
+    totalCount: r.total_count,
+    pendingCount: r.pending_count,
+  }));
 }
 
 export function createApp(db: DatabaseSync) {
@@ -356,40 +436,24 @@ export function createApp(db: DatabaseSync) {
   // --- Categories ---
   app.get('/api/categories', (c) => {
     const userId = c.get('userId');
-    const rows = db
-      .prepare(
-        `SELECT
-           c.*,
-           COUNT(t.id) AS total_count,
-           COALESCE(SUM(CASE WHEN t.status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count
-         FROM categories c
-         LEFT JOIN tasks t ON t.category_id = c.id AND t.user_id = c.user_id
-         WHERE c.user_id = ?
-         GROUP BY c.id
-         ORDER BY c.sort_order ASC, lower(c.name) ASC`,
-      )
-      .all(userId) as unknown as Array<DbCategory & { total_count: number; pending_count: number }>;
-
-    return c.json({
-      categories: rows.map((r) => ({
-        id: r.id,
-        name: r.name,
-        color: r.color,
-        icon: r.icon,
-        sortOrder: r.sort_order,
-        totalCount: r.total_count,
-        pendingCount: r.pending_count,
-      })),
-    });
+    return c.json({ categories: listCategories(db, userId) });
   });
 
   app.post('/api/categories', async (c) => {
     const userId = c.get('userId');
-    let body: { name?: unknown; color?: unknown; icon?: unknown };
+    let body: { id?: unknown; name?: unknown; color?: unknown; icon?: unknown };
     try {
       body = await c.req.json();
     } catch {
       return c.json({ error: 'Invalid JSON request body.' }, 400);
+    }
+
+    const clientId = parseClientUuid(body.id);
+    if (clientId) {
+      const existingById = listCategories(db, userId).find((cat) => cat.id === clientId);
+      if (existingById) {
+        return c.json({ category: existingById });
+      }
     }
 
     const name = typeof body.name === 'string' ? body.name.trim() : '';
@@ -411,7 +475,7 @@ export function createApp(db: DatabaseSync) {
       .prepare('SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM categories WHERE user_id = ?')
       .get(userId) as { max_order: number };
 
-    const id = crypto.randomUUID();
+    const id = clientId ?? crypto.randomUUID();
     const nowIso = new Date().toISOString();
     db.prepare(
       `INSERT INTO categories (id, user_id, name, color, icon, sort_order, created_at)
@@ -541,61 +605,24 @@ export function createApp(db: DatabaseSync) {
   // --- Projects ---
   app.get('/api/projects', (c) => {
     const userId = c.get('userId');
-    const rows = db
-      .prepare(
-        `SELECT
-           p.*,
-           c.name AS category_name,
-           c.color AS category_color,
-           c.icon AS category_icon,
-           COUNT(t.id) AS total_count,
-           COALESCE(SUM(CASE WHEN t.status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count
-         FROM projects p
-         LEFT JOIN categories c ON c.id = p.category_id
-         LEFT JOIN tasks t ON t.project_id = p.id AND t.user_id = p.user_id
-         WHERE p.user_id = ?
-         GROUP BY p.id
-         ORDER BY p.sort_order ASC, lower(p.name) ASC`,
-      )
-      .all(userId) as unknown as Array<
-      DbProject & {
-        category_name: string | null;
-        category_color: string | null;
-        category_icon: string | null;
-        total_count: number;
-        pending_count: number;
-      }
-    >;
-
-    return c.json({
-      projects: rows.map((r) => ({
-        id: r.id,
-        name: r.name,
-        color: r.color,
-        description: r.description,
-        categoryId: r.category_id,
-        category: r.category_id
-          ? {
-              id: r.category_id,
-              name: r.category_name ?? 'Category',
-              color: r.category_color ?? '#64748b',
-              icon: r.category_icon ?? 'folder',
-            }
-          : null,
-        sortOrder: r.sort_order,
-        totalCount: r.total_count,
-        pendingCount: r.pending_count,
-      })),
-    });
+    return c.json({ projects: listProjects(db, userId) });
   });
 
   app.post('/api/projects', async (c) => {
     const userId = c.get('userId');
-    let body: { name?: unknown; color?: unknown; description?: unknown; categoryId?: unknown };
+    let body: { id?: unknown; name?: unknown; color?: unknown; description?: unknown; categoryId?: unknown };
     try {
       body = await c.req.json();
     } catch {
       return c.json({ error: 'Invalid JSON request body.' }, 400);
+    }
+
+    const clientId = parseClientUuid(body.id);
+    if (clientId) {
+      const existingById = listProjects(db, userId).find((p) => p.id === clientId);
+      if (existingById) {
+        return c.json({ project: existingById });
+      }
     }
 
     const name = typeof body.name === 'string' ? body.name.trim() : '';
@@ -630,7 +657,7 @@ export function createApp(db: DatabaseSync) {
       .prepare('SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM projects WHERE user_id = ?')
       .get(userId) as { max_order: number };
 
-    const id = crypto.randomUUID();
+    const id = clientId ?? crypto.randomUUID();
     const nowIso = new Date().toISOString();
     db.prepare(
       `INSERT INTO projects (id, user_id, category_id, name, color, description, sort_order, created_at)
@@ -793,6 +820,21 @@ export function createApp(db: DatabaseSync) {
       return c.json({ error: 'Please attach an image file.' }, 400);
     }
     const file = form.get('file');
+    const clientImageId = parseClientUuid(form.get('id'));
+
+    if (clientImageId) {
+      const existingImg = db
+        .prepare('SELECT id, mime_type, size_bytes FROM images WHERE id = ? AND user_id = ?')
+        .get(clientImageId, userId) as { id: string; mime_type: string; size_bytes: number } | undefined;
+      if (existingImg) {
+        return c.json({
+          imageId: existingImg.id,
+          imageUrl: `/api/images/${existingImg.id}`,
+          mimeType: existingImg.mime_type,
+          sizeBytes: existingImg.size_bytes,
+        });
+      }
+    }
 
     if (!(file instanceof File)) {
       return c.json({ error: 'Please attach an image file.' }, 400);
@@ -805,7 +847,7 @@ export function createApp(db: DatabaseSync) {
     }
 
     const buffer = new Uint8Array(await file.arrayBuffer());
-    const id = crypto.randomUUID();
+    const id = clientImageId ?? crypto.randomUUID();
     const safeName = (file.name || 'image').replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 80);
 
     db.prepare(
@@ -896,6 +938,14 @@ export function createApp(db: DatabaseSync) {
       return c.json({ error: 'Invalid JSON request body.' }, 400);
     }
 
+    const clientId = parseClientUuid(body.id);
+    if (clientId) {
+      const existingTask = fetchTaskById(db, userId, clientId);
+      if (existingTask) {
+        return c.json({ task: existingTask });
+      }
+    }
+
     const title = typeof body.title === 'string' ? body.title.trim() : '';
     if (title.length < 1 || title.length > 200) {
       return c.json({ error: 'Task title must be 1–200 characters.' }, 400);
@@ -960,7 +1010,7 @@ export function createApp(db: DatabaseSync) {
     }
 
     const autoRollover = body.autoRollover === false ? 0 : 1;
-    const id = crypto.randomUUID();
+    const id = clientId ?? crypto.randomUUID();
     const nowIso = new Date().toISOString();
 
     db.prepare(
@@ -1206,11 +1256,19 @@ export function createApp(db: DatabaseSync) {
       return c.json({ error: 'Task not found.' }, 404);
     }
 
-    let body: { scheduledDate?: unknown; deadline?: unknown };
+    let body: { scheduledDate?: unknown; deadline?: unknown; newId?: unknown };
     try {
       body = await c.req.json();
     } catch {
       return c.json({ error: 'Invalid JSON request body.' }, 400);
+    }
+
+    const clientNewId = parseClientUuid(body.newId);
+    if (clientNewId) {
+      const alreadyCreated = fetchTaskById(db, userId, clientNewId);
+      if (alreadyCreated) {
+        return c.json({ task: alreadyCreated, mode: 'created' });
+      }
     }
 
     const parsedDate = parsePlainDate(typeof body.scheduledDate === 'string' ? body.scheduledDate : null);
@@ -1267,7 +1325,7 @@ export function createApp(db: DatabaseSync) {
     }
 
     // Otherwise create a fresh pending task for that date
-    const newId = crypto.randomUUID();
+    const newId = clientNewId ?? crypto.randomUUID();
     db.prepare(
       `INSERT INTO tasks (
         id, user_id, title, description, image_id, scheduled_date, deadline,
@@ -1419,6 +1477,41 @@ export function createApp(db: DatabaseSync) {
 
     const report = computeAnalytics(db, userId, period, clientToday, clientTz);
     return c.json(report);
+  });
+
+  // --- Full Offline Sync Snapshot ---
+  app.get('/api/sync/snapshot', (c) => {
+    const userId = c.get('userId');
+    const clientToday = c.get('clientToday');
+    const rolledOverThisCheck = ensureRolloverForDate(db, userId, clientToday);
+
+    const categories = listCategories(db, userId);
+    const projects = listProjects(db, userId);
+    const taskRows = db
+      .prepare(
+        `SELECT t.*,
+                c.name AS category_name, c.color AS category_color, c.icon AS category_icon,
+                p.name AS project_name, p.color AS project_color
+         FROM tasks t
+         LEFT JOIN categories c ON c.id = t.category_id
+         LEFT JOIN projects p ON p.id = t.project_id
+         WHERE t.user_id = ?
+         ORDER BY
+           t.scheduled_date ASC,
+           CASE t.status WHEN 'pending' THEN 0 WHEN 'rolled_over' THEN 1 ELSE 2 END,
+           CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
+           t.sort_order ASC,
+           t.created_at ASC`,
+      )
+      .all(userId) as unknown as TaskRowWithRelations[];
+
+    return c.json({
+      today: clientToday,
+      rolledOverThisCheck,
+      categories,
+      projects,
+      tasks: taskRows.map(serializeTask),
+    });
   });
 
   // --- Personal Data Export (Privacy / Portability) ---

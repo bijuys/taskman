@@ -213,7 +213,8 @@ export function CalendarView({
                   {hasTasks && stat ? (
                     <div>
                       <div className="cal-day-status">
-                        {stat.completed}/{stat.total} done
+                        {stat.completed}/{stat.total}
+                        <span className="cal-done-word"> done</span>
                       </div>
                       <div className="cal-day-bar" aria-hidden="true">
                         <div

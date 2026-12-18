@@ -211,7 +211,12 @@ export function AnalyticsView({ refreshTrigger }: AnalyticsViewProps) {
               </div>
             </div>
 
-            <div className="chart-scroll">
+            <div
+              className="chart-scroll"
+              tabIndex={0}
+              role="region"
+              aria-label={`Scrollable ${period} completion chart`}
+            >
               <svg
                 role="img"
                 aria-label={`Task completion chart grouped by ${period}`}
@@ -434,7 +439,13 @@ export function AnalyticsView({ refreshTrigger }: AnalyticsViewProps) {
             <summary style={{ fontWeight: 600, cursor: 'pointer' }}>
               Detailed {PERIOD_TABS.find((t) => t.id === period)?.label} Breakdown Table
             </summary>
-            <div className="data-table-wrap" style={{ marginTop: '0.875rem' }}>
+            <div
+              className="data-table-wrap"
+              style={{ marginTop: '0.875rem' }}
+              tabIndex={0}
+              role="region"
+              aria-label={`Performance breakdown table by ${period}`}
+            >
               <table className="data-table">
                 <caption>Performance breakdown by {period}</caption>
                 <thead>

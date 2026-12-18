@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { ImagePlus, Plus, Trash2, X } from 'lucide-react';
 import { api, ApiError } from '../api';
+import { useOfflineImageUrl } from '../hooks/useOfflineImageUrl';
 import type { Category, Priority, Project, Task } from '../types';
 import { attachLightDismissFallback, closeDialogAnimated } from '../utils/dialog';
 import { prepareImageForUpload } from '../utils/image';
@@ -55,6 +56,7 @@ export function TaskModal({
   const [imageId, setImageId] = useState<string | null>(null);
   const [imagePreviewUrl, setImagePreviewUrl] = useState<string | null>(null);
   const [uploadingImage, setUploadingImage] = useState(false);
+  const resolvedPreviewUrl = useOfflineImageUrl(imagePreviewUrl);
 
   const [showNewCat, setShowNewCat] = useState(false);
   const [newCatName, setNewCatName] = useState('');
@@ -626,17 +628,21 @@ export function TaskModal({
             />
             {imagePreviewUrl ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
-                <img
-                  src={imagePreviewUrl}
-                  alt="Task attachment preview"
-                  style={{
-                    inlineSize: 120,
-                    blockSize: 80,
-                    objectFit: 'cover',
-                    borderRadius: 10,
-                    border: '1px solid var(--border-subtle)',
-                  }}
-                />
+                {resolvedPreviewUrl ? (
+                  <img
+                    src={resolvedPreviewUrl}
+                    alt="Task attachment preview"
+                    style={{
+                      inlineSize: 120,
+                      blockSize: 80,
+                      objectFit: 'cover',
+                      borderRadius: 10,
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  />
+                ) : (
+                  <span className="badge badge-neutral">Image attached (available online)</span>
+                )}
                 <div style={{ display: 'flex', gap: '0.5rem' }}>
                   <button
                     type="button"
