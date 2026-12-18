@@ -266,15 +266,17 @@ async function sendOutboxOp(op: OutboxOp): Promise<Response> {
         headers: buildApiHeaders(true),
         body: JSON.stringify(op.payload),
       });
-    case 'completeTask':
+    case 'completeTask': {
+      const body: Record<string, unknown> = {};
+      if (op.completionNote !== undefined) body.completionNote = op.completionNote;
+      if (op.completionImageId !== undefined) body.completionImageId = op.completionImageId;
       return fetch(`/api/tasks/${encodeURIComponent(op.taskId)}/complete`, {
         method: 'POST',
         credentials: 'include',
         headers: buildApiHeaders(true),
-        body: JSON.stringify(
-          op.completionNote !== undefined ? { completionNote: op.completionNote } : {},
-        ),
+        body: JSON.stringify(body),
       });
+    }
     case 'undoCompleteTask':
       return fetch(`/api/tasks/${encodeURIComponent(op.taskId)}/undo-complete`, {
         method: 'POST',

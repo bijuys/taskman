@@ -1,23 +1,43 @@
 # MyTasks
 
-A private, single-user daily task manager, calendar heatmap, and performance growth analytics web & mobile app (PWA).
+A multi-user invite-only SaaS & mobile offline-capable PWA for daily task planning, calendar heatmaps, and performance growth analytics.
 
 ## Features
 
-- **Blank-Screen Private Access**: Unauthenticated users see only the login screen (or one-time single-owner setup on initial launch). All APIs and image attachments require an `HttpOnly` session cookie.
-- **In-App Security Controls**: Change your password, update email, or lock all active sessions inside **Security & Preferences**.
-- **Rich Daily Tasks**: Schedule tasks per day with Title, Description, optional Image attachment (client-optimized before upload), Deadline (date & time), Priority (`Low`, `Medium`, `High`, `Urgent`), Category, and optional estimated minutes.
-- **Completion Details & Instant Undo**: Check off tasks with an inline **Completion details** box for notes/outcomes, plus immediate **Undo** via toast notification or right on the task row.
-- **Automatic Next-Day Recreation & Manual Rescheduling**: Unfinished tasks with rollover enabled automatically carry over to the next day without falsifying past calendar ratios, or you can manually reschedule any task to another date along with a new deadline.
-- **Interactive Monthly Calendar**: Navigate forward/backward by month with **Green** cells for 100% completed days, **Red** cells scaled in intensity by incompletion percentage (`(total - done) / total`), and `3/6 done` counts.
-- **Performance & Growth Analytics**: Analyze completion rate, deadline adherence, streaks, category performance, and growth momentum across **Days**, **Weeks**, **Months**, and **Years**.
-- **Web & Mobile Ready (PWA)**: Mobile-first bottom navigation and bottom-sheet modals on phones, desktop sidebar workspace on wide screens, system/light/dark themes, and installable PWA manifest.
+- **Invite-Only Multi-User SaaS & Super Admin Area**:
+  - **Super Admin Setup & Legacy Retention**: Upgrading an existing database retains existing accounts as standard `user`s while creating a new `super_admin` account.
+  - **Invitations & User Management**: Super Admin can generate targeted or open invite links/codes, edit/suspend/reactivate accounts, reset user passwords, revoke sessions, and delete accounts.
+  - **Full Database Backup & Restore**: Super Admin can download consistent hot SQLite `.db` backups and restore `.db` files safely (with automatic `.pre-restore-*.bak` safety backups and legacy schema migration).
+- **User Profile, Avatar & Task Completion Photos**:
+  - Each user can upload a profile picture, update their display name/email/password, and export or restore personal JSON backups (including images).
+  - Tasks support an attachment image on creation/edit plus a dedicated **Completion Photo** upload when completing tasks.
+- **Offline Mobile PWA & Automatic Sync**:
+  - Precached app shell, PNG/SVG home screen icons, IndexedDB local storage (`mytasks-offline-v1`), and background/reconnect sync queue (`outbox`) for tasks, categories, projects, and attached photos.
+- **Calendar Heatmap & Performance Analytics**:
+  - Monthly completion heatmap (100% green vs scaled red intensity), auto-rollover, manual rescheduling, and Days/Weeks/Months/Years analytics.
 
 ## Commands
 
 - **Development (Backend + Vite)**: `npm run dev`
 - **Production Build**: `npm run build`
-- **Production Start**: `npm start` (serves on `http://localhost:3000` and network `0.0.0.0:3000` for mobile testing over Wi-Fi)
+- **Production Start**: `npm start` (serves on `http://localhost:3000` and network `0.0.0.0:3000`)
 - **Run Tests**: `npm test`
 - **Typecheck**: `npm run typecheck`
 - **Emergency Password Reset (CLI)**: `npm run reset-password`
+
+## Persistent Database Environment Variable
+
+Set `MYTASKS_DB_PATH` to a persistent path outside the deployment folder (for example `/var/lib/mytasks/mytasks.db`) so redeployments never overwrite your database. Optional one-time bootstrap variables: `MYTASKS_SUPER_ADMIN_EMAIL` and `MYTASKS_SUPER_ADMIN_PASSWORD`.
+
+
+## Image Storage (Amazon S3 + WebP)
+
+When Amazon S3 environment variables are set (see `.env.example`), uploaded task images, task completion photos, and profile pictures are automatically converted to **WebP** (`image/webp`) and stored privately in S3, while still being served through the authenticated `/api/images/:id` endpoint and cached offline in IndexedDB by the PWA service worker.
+
+- `AWS_ACCESS_KEY_ID` — IAM access key ID (set in `.env`, never commit live keys)
+- `AWS_SECRET_ACCESS_KEY` — IAM secret access key
+- `AWS_REGION` / `AWS_DEFAULT_REGION` — bucket AWS region (e.g. `us-east-1`)
+- `S3_BUCKET` — S3 bucket name (e.g. `indig-taskman`)
+- `S3_PREFIX` — optional object key prefix (defaults to `mytasks`)
+
+If `S3_BUCKET` or credentials are omitted, the server falls back to storing images inside SQLite while reading any existing SQLite-stored rows seamlessly.

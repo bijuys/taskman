@@ -4,12 +4,38 @@ import path from 'node:path';
 
 export type DatabaseSync = Database.Database;
 
+export interface DatabaseBox {
+  db: DatabaseSync;
+  dbPath: string;
+}
+
+export type UserRole = 'super_admin' | 'user';
+
 export interface DbUser {
   id: number;
   email: string;
   password_hash: string;
+  role: UserRole;
+  display_name: string;
+  avatar_image_id: string | null;
+  is_active: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface DbInvite {
+  id: string;
+  token: string;
+  email: string | null;
+  note: string;
+  max_uses: number;
+  uses_count: number;
+  created_by: number | null;
+  created_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  last_used_by_email: string | null;
+  last_used_at: string | null;
 }
 
 export interface DbCategory {
@@ -39,6 +65,7 @@ export interface DbTask {
   title: string;
   description: string;
   image_id: string | null;
+  completion_image_id: string | null;
   scheduled_date: string;
   deadline: string | null;
   priority: 'low' | 'medium' | 'high' | 'urgent';
@@ -58,8 +85,12 @@ export interface DbTask {
   updated_at: string;
 }
 
+export function resolveDatabasePath(dbPath?: string): string {
+  return dbPath ?? process.env.MYTASKS_DB_PATH ?? path.join(process.cwd(), 'data', 'mytasks.db');
+}
+
 export function createDatabase(dbPath?: string): DatabaseSync {
-  const resolvedPath = dbPath ?? process.env.MYTASKS_DB_PATH ?? path.join(process.cwd(), 'data', 'mytasks.db');
+  const resolvedPath = resolveDatabasePath(dbPath);
 
   if (resolvedPath !== ':memory:') {
     const dir = path.dirname(resolvedPath);
@@ -73,9 +104,13 @@ export function createDatabase(dbPath?: string): DatabaseSync {
     PRAGMA busy_timeout = 5000;
 
     CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY CHECK (id = 1),
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('super_admin', 'user')),
+      display_name TEXT NOT NULL DEFAULT '',
+      avatar_image_id TEXT,
+      is_active INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -86,6 +121,21 @@ export function createDatabase(dbPath?: string): DatabaseSync {
       created_at TEXT NOT NULL,
       expires_at TEXT NOT NULL,
       user_agent TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS invites (
+      id TEXT PRIMARY KEY,
+      token TEXT NOT NULL UNIQUE,
+      email TEXT,
+      note TEXT NOT NULL DEFAULT '',
+      max_uses INTEGER NOT NULL DEFAULT 1,
+      uses_count INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT,
+      revoked_at TEXT,
+      last_used_by_email TEXT,
+      last_used_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS categories (
@@ -122,6 +172,8 @@ export function createDatabase(dbPath?: string): DatabaseSync {
       filename TEXT NOT NULL,
       data BLOB NOT NULL,
       size_bytes INTEGER NOT NULL,
+      storage_backend TEXT NOT NULL DEFAULT 'sqlite',
+      s3_key TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -131,6 +183,7 @@ export function createDatabase(dbPath?: string): DatabaseSync {
       title TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
       image_id TEXT REFERENCES images(id) ON DELETE SET NULL,
+      completion_image_id TEXT REFERENCES images(id) ON DELETE SET NULL,
       scheduled_date TEXT NOT NULL,
       deadline TEXT,
       priority TEXT NOT NULL DEFAULT 'medium' CHECK (priority IN ('low', 'medium', 'high', 'urgent')),
@@ -160,15 +213,93 @@ export function createDatabase(dbPath?: string): DatabaseSync {
       ON tasks(user_id, category_id);
   `);
 
+  // Migrate legacy single-user `users` table (retaining existing users as `role = 'user'`)
+  const userTableMeta = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+    .get() as { sql: string } | undefined;
+  const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  const hasSingleUserCheck = Boolean(
+    userTableMeta?.sql && /CHECK\s*\(\s*id\s*=\s*1\s*\)/i.test(userTableMeta.sql),
+  );
+  const missingUserCols =
+    !userCols.some((c) => c.name === 'role') ||
+    !userCols.some((c) => c.name === 'display_name') ||
+    !userCols.some((c) => c.name === 'avatar_image_id') ||
+    !userCols.some((c) => c.name === 'is_active');
+
+  if (hasSingleUserCheck || missingUserCols) {
+    const hasRoleCol = userCols.some((c) => c.name === 'role');
+    const hasNameCol = userCols.some((c) => c.name === 'display_name');
+    const hasAvatarCol = userCols.some((c) => c.name === 'avatar_image_id');
+    const hasActiveCol = userCols.some((c) => c.name === 'is_active');
+
+    db.pragma('foreign_keys = OFF');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        CREATE TABLE users_migrated (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          email TEXT NOT NULL UNIQUE,
+          password_hash TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('super_admin', 'user')),
+          display_name TEXT NOT NULL DEFAULT '',
+          avatar_image_id TEXT REFERENCES images(id) ON DELETE SET NULL,
+          is_active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      db.exec(`
+        INSERT INTO users_migrated (
+          id, email, password_hash, role, display_name, avatar_image_id, is_active, created_at, updated_at
+        )
+        SELECT
+          id,
+          email,
+          password_hash,
+          ${hasRoleCol ? "CASE WHEN role IN ('super_admin', 'user') THEN role ELSE 'user' END" : "'user'"},
+          ${hasNameCol ? 'COALESCE(display_name, \'\')' : "''"},
+          ${hasAvatarCol ? 'avatar_image_id' : 'NULL'},
+          ${hasActiveCol ? 'COALESCE(is_active, 1)' : '1'},
+          created_at,
+          updated_at
+        FROM users;
+      `);
+      db.exec('DROP TABLE users; ALTER TABLE users_migrated RENAME TO users;');
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      db.pragma('foreign_keys = ON');
+      throw err;
+    }
+    db.pragma('foreign_keys = ON');
+  }
+
+  // Migrate legacy `tasks` and `projects` columns
   const taskCols = db.prepare('PRAGMA table_info(tasks)').all() as Array<{ name: string }>;
   if (!taskCols.some((col) => col.name === 'project_id')) {
     db.exec('ALTER TABLE tasks ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE SET NULL');
   }
+  if (!taskCols.some((col) => col.name === 'completion_image_id')) {
+    db.exec(
+      'ALTER TABLE tasks ADD COLUMN completion_image_id TEXT REFERENCES images(id) ON DELETE SET NULL',
+    );
+  }
   db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_user_project ON tasks(user_id, project_id)');
+
+  const imageCols = db.prepare('PRAGMA table_info(images)').all() as Array<{ name: string }>;
+  if (!imageCols.some((col) => col.name === 'storage_backend')) {
+    db.exec("ALTER TABLE images ADD COLUMN storage_backend TEXT NOT NULL DEFAULT 'sqlite'");
+  }
+  if (!imageCols.some((col) => col.name === 's3_key')) {
+    db.exec('ALTER TABLE images ADD COLUMN s3_key TEXT');
+  }
 
   const projCols = db.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>;
   if (!projCols.some((col) => col.name === 'category_id')) {
-    db.exec('ALTER TABLE projects ADD COLUMN category_id TEXT REFERENCES categories(id) ON DELETE SET NULL');
+    db.exec(
+      'ALTER TABLE projects ADD COLUMN category_id TEXT REFERENCES categories(id) ON DELETE SET NULL',
+    );
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_projects_user_category ON projects(user_id, category_id)');
   db.exec(`
@@ -184,6 +315,12 @@ export function createDatabase(dbPath?: string): DatabaseSync {
   `);
 
   return db;
+}
+
+export function createDatabaseBox(dbPath?: string): DatabaseBox {
+  const resolved = resolveDatabasePath(dbPath);
+  const db = createDatabase(resolved);
+  return { db, dbPath: resolved };
 }
 
 export function seedDefaultCategories(db: DatabaseSync, userId: number): void {

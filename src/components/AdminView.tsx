@@ -1,0 +1,980 @@
+import { useCallback, useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import {
+  Copy,
+  DatabaseBackup,
+  Edit3,
+  KeyRound,
+  Link2,
+  LogOut,
+  Plus,
+  RefreshCw,
+  Shield,
+  ShieldOff,
+  Trash2,
+  Upload,
+  UserCheck,
+  Users,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import { api, ApiError } from '../api';
+import type { SyncStatus } from '../offline/sync';
+import type { AdminInvite, AdminOverview, AdminUser } from '../types';
+import { attachLightDismissFallback, closeDialogAnimated } from '../utils/dialog';
+import { UserAvatar } from './UserAvatar';
+
+interface AdminViewProps {
+  currentUserId: number;
+  syncStatus: SyncStatus;
+  onRefreshWorkspace: () => void;
+  onNotify: (msg: string) => void;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function getInviteStatus(inv: AdminInvite): { label: string; tone: string } {
+  if (inv.revokedAt) return { label: 'Revoked', tone: 'badge-overdue' };
+  if (inv.usesCount >= inv.maxUses) return { label: 'Used', tone: 'badge-success' };
+  if (inv.expiresAt && inv.expiresAt <= new Date().toISOString()) {
+    return { label: 'Expired', tone: 'badge-due-soon' };
+  }
+  return { label: 'Active', tone: 'badge-priority-medium' };
+}
+
+export function AdminView({
+  currentUserId,
+  syncStatus,
+  onRefreshWorkspace,
+  onNotify,
+}: AdminViewProps) {
+  const [overview, setOverview] = useState<AdminOverview | null>(null);
+  const [users, setUsers] = useState<AdminUser[]>([]);
+  const [invites, setInvites] = useState<AdminInvite[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  // Create invite state
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteNote, setInviteNote] = useState('');
+  const [inviteMaxUses, setInviteMaxUses] = useState('1');
+  const [inviteExpiryDays, setInviteExpiryDays] = useState('7');
+  const [creatingInvite, setCreatingInvite] = useState(false);
+  const [latestInvite, setLatestInvite] = useState<AdminInvite | null>(null);
+
+  // DB backup/restore state
+  const dbFileInputRef = useRef<HTMLInputElement>(null);
+  const [backingUpDb, setBackingUpDb] = useState(false);
+  const [pendingDbFile, setPendingDbFile] = useState<File | null>(null);
+  const [restoringDb, setRestoringDb] = useState(false);
+  const [restoreBanner, setRestoreBanner] = useState<{ type: 'success' | 'danger'; text: string } | null>(
+    null,
+  );
+  const restoreDialogRef = useRef<HTMLDialogElement>(null);
+  const restoreTitleId = useId();
+
+  // Edit user dialog
+  const [editingUser, setEditingUser] = useState<AdminUser | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+  const [editActive, setEditActive] = useState(true);
+  const [savingUser, setSavingUser] = useState(false);
+  const editUserDialogRef = useRef<HTMLDialogElement>(null);
+  const editUserTitleId = useId();
+
+  // Reset password dialog
+  const [pwTargetUser, setPwTargetUser] = useState<AdminUser | null>(null);
+  const [resetPwValue, setResetPwValue] = useState('');
+  const [resettingPw, setResettingPw] = useState(false);
+  const resetPwDialogRef = useRef<HTMLDialogElement>(null);
+  const resetPwTitleId = useId();
+
+  // Delete user dialog
+  const [deletingUser, setDeletingUser] = useState<AdminUser | null>(null);
+  const [deletingBusy, setDeletingBusy] = useState(false);
+  const deleteUserDialogRef = useRef<HTMLDialogElement>(null);
+  const deleteUserTitleId = useId();
+
+  const loadAdminData = useCallback(async () => {
+    if (!syncStatus.online) {
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    try {
+      const [ov, usr, inv] = await Promise.all([
+        api.getAdminOverview(),
+        api.getAdminUsers(),
+        api.getAdminInvites(),
+      ]);
+      setOverview(ov);
+      setUsers(usr.users);
+      setInvites(inv.invites);
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Could not load admin dashboard.');
+    } finally {
+      setLoading(false);
+    }
+  }, [syncStatus.online, onNotify]);
+
+  useEffect(() => {
+    void loadAdminData();
+  }, [loadAdminData]);
+
+  // Dialog lifecycle helpers
+  useEffect(() => {
+    const dialog = editUserDialogRef.current;
+    if (!dialog) return;
+    if (editingUser && !dialog.open) {
+      setEditName(editingUser.displayName);
+      setEditEmail(editingUser.email);
+      setEditActive(editingUser.isActive);
+      dialog.showModal();
+    } else if (!editingUser && dialog.open) {
+      void closeDialogAnimated(dialog);
+    }
+  }, [editingUser]);
+
+  useEffect(() => {
+    const dialog = editUserDialogRef.current;
+    if (!dialog) return;
+    const close = () => void closeDialogAnimated(dialog).then(() => setEditingUser(null));
+    const onCancel = (e: Event) => {
+      e.preventDefault();
+      close();
+    };
+    const cleanup = attachLightDismissFallback(dialog, close);
+    dialog.addEventListener('cancel', onCancel);
+    return () => {
+      dialog.removeEventListener('cancel', onCancel);
+      cleanup();
+    };
+  }, [editingUser]);
+
+  useEffect(() => {
+    const dialog = resetPwDialogRef.current;
+    if (!dialog) return;
+    if (pwTargetUser && !dialog.open) {
+      setResetPwValue('');
+      dialog.showModal();
+    } else if (!pwTargetUser && dialog.open) {
+      void closeDialogAnimated(dialog);
+    }
+  }, [pwTargetUser]);
+
+  useEffect(() => {
+    const dialog = resetPwDialogRef.current;
+    if (!dialog) return;
+    const close = () => void closeDialogAnimated(dialog).then(() => setPwTargetUser(null));
+    const onCancel = (e: Event) => {
+      e.preventDefault();
+      close();
+    };
+    const cleanup = attachLightDismissFallback(dialog, close);
+    dialog.addEventListener('cancel', onCancel);
+    return () => {
+      dialog.removeEventListener('cancel', onCancel);
+      cleanup();
+    };
+  }, [pwTargetUser]);
+
+  useEffect(() => {
+    const dialog = deleteUserDialogRef.current;
+    if (!dialog) return;
+    if (deletingUser && !dialog.open) {
+      dialog.showModal();
+    } else if (!deletingUser && dialog.open) {
+      void closeDialogAnimated(dialog);
+    }
+  }, [deletingUser]);
+
+  useEffect(() => {
+    const dialog = deleteUserDialogRef.current;
+    if (!dialog) return;
+    const close = () => void closeDialogAnimated(dialog).then(() => setDeletingUser(null));
+    const onCancel = (e: Event) => {
+      e.preventDefault();
+      close();
+    };
+    const cleanup = attachLightDismissFallback(dialog, close);
+    dialog.addEventListener('cancel', onCancel);
+    return () => {
+      dialog.removeEventListener('cancel', onCancel);
+      cleanup();
+    };
+  }, [deletingUser]);
+
+  useEffect(() => {
+    const dialog = restoreDialogRef.current;
+    if (!dialog) return;
+    if (pendingDbFile && !dialog.open) {
+      dialog.showModal();
+    } else if (!pendingDbFile && dialog.open) {
+      void closeDialogAnimated(dialog);
+    }
+  }, [pendingDbFile]);
+
+  useEffect(() => {
+    const dialog = restoreDialogRef.current;
+    if (!dialog) return;
+    const close = () => void closeDialogAnimated(dialog).then(() => setPendingDbFile(null));
+    const onCancel = (e: Event) => {
+      e.preventDefault();
+      close();
+    };
+    const cleanup = attachLightDismissFallback(dialog, close);
+    dialog.addEventListener('cancel', onCancel);
+    return () => {
+      dialog.removeEventListener('cancel', onCancel);
+      cleanup();
+    };
+  }, [pendingDbFile]);
+
+  const buildInviteUrl = (token: string) => `${window.location.origin}/?invite=${encodeURIComponent(token)}`;
+
+  const copyText = async (value: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      onNotify(`Copied ${label} to clipboard.`);
+    } catch {
+      onNotify(`Could not copy automatically — select and copy ${label}.`);
+    }
+  };
+
+  const handleCreateInvite = async (e: FormEvent) => {
+    e.preventDefault();
+    setCreatingInvite(true);
+    try {
+      const res = await api.createAdminInvite({
+        email: inviteEmail.trim() || undefined,
+        note: inviteNote.trim() || undefined,
+        maxUses: Number(inviteMaxUses) || 1,
+        expiresInDays: inviteExpiryDays === 'never' ? undefined : Number(inviteExpiryDays),
+      });
+      setLatestInvite(res.invite);
+      setInviteEmail('');
+      setInviteNote('');
+      await loadAdminData();
+      onNotify('Invitation created. Share the link or invite code.');
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Could not create invitation.');
+    } finally {
+      setCreatingInvite(false);
+    }
+  };
+
+  const handleRevokeInvite = async (id: string) => {
+    try {
+      await api.revokeAdminInvite(id);
+      await loadAdminData();
+      onNotify('Invitation revoked.');
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Could not revoke invitation.');
+    }
+  };
+
+  const handleSaveUserEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingUser) return;
+    setSavingUser(true);
+    try {
+      await api.updateAdminUser(editingUser.id, {
+        displayName: editName.trim(),
+        email: editEmail.trim(),
+        isActive: editActive,
+      });
+      await closeDialogAnimated(editUserDialogRef.current);
+      setEditingUser(null);
+      await loadAdminData();
+      onNotify('User updated.');
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Failed to update user.');
+    } finally {
+      setSavingUser(false);
+    }
+  };
+
+  const handleResetUserPassword = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!pwTargetUser) return;
+    setResettingPw(true);
+    try {
+      await api.resetAdminUserPassword(pwTargetUser.id, resetPwValue);
+      await closeDialogAnimated(resetPwDialogRef.current);
+      setPwTargetUser(null);
+      setResetPwValue('');
+      await loadAdminData();
+      onNotify(`Password updated for ${pwTargetUser.email}.`);
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Could not reset password.');
+    } finally {
+      setResettingPw(false);
+    }
+  };
+
+  const handleToggleUserStatus = async (user: AdminUser) => {
+    try {
+      await api.updateAdminUser(user.id, { isActive: !user.isActive });
+      await loadAdminData();
+      onNotify(user.isActive ? `Suspended ${user.email}.` : `Reactivated ${user.email}.`);
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Could not update user status.');
+    }
+  };
+
+  const handleRevokeSessions = async (user: AdminUser) => {
+    try {
+      await api.revokeAdminUserSessions(user.id);
+      await loadAdminData();
+      onNotify(`Signed out all sessions for ${user.email}.`);
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Could not revoke sessions.');
+    }
+  };
+
+  const handleDeleteUser = async () => {
+    if (!deletingUser) return;
+    setDeletingBusy(true);
+    try {
+      await api.deleteAdminUser(deletingUser.id);
+      await closeDialogAnimated(deleteUserDialogRef.current);
+      setDeletingUser(null);
+      await loadAdminData();
+      onNotify('User account deleted.');
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Failed to delete user.');
+    } finally {
+      setDeletingBusy(false);
+    }
+  };
+
+  const handleDownloadDbBackup = async () => {
+    setBackingUpDb(true);
+    try {
+      const { blob, filename } = await api.downloadSqliteBackup();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      onNotify(`Downloaded full SQLite backup (${filename}).`);
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Failed to download database backup.');
+    } finally {
+      setBackingUpDb(false);
+    }
+  };
+
+  const handleDbFileSelected = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setRestoreBanner(null);
+    setPendingDbFile(file);
+    if (dbFileInputRef.current) dbFileInputRef.current.value = '';
+  };
+
+  const confirmRestoreDb = async () => {
+    if (!pendingDbFile) return;
+    setRestoringDb(true);
+    setRestoreBanner(null);
+    try {
+      const res = await api.restoreSqliteBackup(pendingDbFile);
+      await closeDialogAnimated(restoreDialogRef.current);
+      setPendingDbFile(null);
+      await api.syncNow();
+      await loadAdminData();
+      onRefreshWorkspace();
+      const msg = `Database restored (${res.restoredUsers} users, ${res.restoredTasks} tasks). Safety backup saved on server.`;
+      setRestoreBanner({ type: 'success', text: msg });
+      onNotify(msg);
+    } catch (err) {
+      await closeDialogAnimated(restoreDialogRef.current);
+      setPendingDbFile(null);
+      setRestoreBanner({
+        type: 'danger',
+        text: err instanceof ApiError ? err.message : 'Database restore failed.',
+      });
+    } finally {
+      setRestoringDb(false);
+    }
+  };
+
+  return (
+    <>
+      <section aria-labelledby="admin-heading" style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+        <div className="page-header">
+          <div>
+            <h1 id="admin-heading" className="page-title" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <Shield size={24} aria-hidden="true" />
+              <span>Super Admin Area</span>
+            </h1>
+            <p className="page-subtitle">
+              Invite users, manage accounts, and create or restore full SQLite database backups.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={!syncStatus.online || loading}
+            onClick={() => void loadAdminData()}
+          >
+            <RefreshCw size={15} className={loading ? 'spin-icon' : undefined} aria-hidden="true" />
+            <span>Refresh</span>
+          </button>
+        </div>
+
+        {!syncStatus.online ? (
+          <div className="alert-banner alert-danger" role="status">
+            <WifiOff size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>
+              You are offline. Super Admin user management, invitations, and database backups require an active server connection.
+            </span>
+          </div>
+        ) : null}
+
+        {overview ? (
+          <div className="kpi-grid">
+            <div className="card kpi-card">
+              <span className="kpi-label">Registered Users</span>
+              <span className="kpi-value">{overview.totalUsers}</span>
+              <span className="kpi-sub">{overview.activeUsers} active accounts</span>
+            </div>
+            <div className="card kpi-card">
+              <span className="kpi-label">Total Workspace Tasks</span>
+              <span className="kpi-value">{overview.totalTasks}</span>
+              <span className="kpi-sub">
+                {overview.totalImages} stored images ·{' '}
+                {overview.imageStorageMode === 's3'
+                  ? `Amazon S3 (${overview.s3Bucket ?? 'S3'} · WebP)`
+                  : 'SQLite'}
+              </span>
+            </div>
+            <div className="card kpi-card">
+              <span className="kpi-label">Active Invites</span>
+              <span className="kpi-value">{overview.activeInvites}</span>
+              <span className="kpi-sub">Ready for new signups</span>
+            </div>
+            <div className="card kpi-card">
+              <span className="kpi-label">Database Size</span>
+              <span className="kpi-value">{formatBytes(overview.dbSizeBytes)}</span>
+              <span className="kpi-sub" style={{ overflowWrap: 'anywhere' }}>
+                {overview.dbPath}
+              </span>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="settings-grid">
+          {/* Database Backup & Restore */}
+          <div className="card settings-card">
+            <h2 style={{ margin: 0, fontSize: '1.125rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <DatabaseBackup size={19} aria-hidden="true" />
+              <span>Full Database Backup &amp; Restore</span>
+            </h2>
+            <p className="field-hint" style={{ margin: 0 }}>
+              Download a consistent SQLite snapshot (<code>.db</code>) of all users, tasks, categories, and images, or restore from a previous <code>.db</code> backup file. Legacy single-user databases are automatically upgraded while retaining existing users.
+            </p>
+
+            {restoreBanner ? (
+              <div className={`alert-banner alert-${restoreBanner.type}`} role="alert">
+                <span>{restoreBanner.text}</span>
+              </div>
+            ) : null}
+
+            <input
+              ref={dbFileInputRef}
+              type="file"
+              accept=".db,.sqlite,.sqlite3,application/x-sqlite3,application/octet-stream"
+              className="visually-hidden"
+              aria-label="Choose SQLite database backup file to restore"
+              onChange={handleDbFileSelected}
+            />
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.625rem' }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={backingUpDb || !syncStatus.online}
+                onClick={() => void handleDownloadDbBackup()}
+              >
+                <DatabaseBackup size={16} aria-hidden="true" />
+                <span>{backingUpDb ? 'Creating Backup…' : 'Backup Database (.db)'}</span>
+              </button>
+
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={restoringDb || !syncStatus.online}
+                onClick={() => dbFileInputRef.current?.click()}
+              >
+                <Upload size={16} aria-hidden="true" />
+                <span>Restore Database (.db)</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Invite Users */}
+          <form className="card settings-card" onSubmit={handleCreateInvite}>
+            <h2 style={{ margin: 0, fontSize: '1.125rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <Link2 size={19} aria-hidden="true" />
+              <span>Invite Anyone to Sign Up</span>
+            </h2>
+            <p className="field-hint" style={{ margin: 0 }}>
+              Generate an invitation link or code. Leave email blank to create an open invite link anyone can use to register.
+            </p>
+
+            <div className="two-col">
+              <div className="field">
+                <label htmlFor="invite-email">Target Email (Optional)</label>
+                <input
+                  id="invite-email"
+                  name="inviteEmail"
+                  type="email"
+                  className="input"
+                  placeholder="anyone@example.com"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  value={inviteEmail}
+                  onChange={(e) => setInviteEmail(e.target.value)}
+                />
+              </div>
+
+              <div className="field">
+                <label htmlFor="invite-note">Label / Note (Optional)</label>
+                <input
+                  id="invite-note"
+                  name="inviteNote"
+                  type="text"
+                  className="input"
+                  placeholder="e.g., Design team, Personal mobile"
+                  maxLength={120}
+                  value={inviteNote}
+                  onChange={(e) => setInviteNote(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="two-col">
+              <div className="field">
+                <label htmlFor="invite-max-uses">Max Signups</label>
+                <select
+                  id="invite-max-uses"
+                  className="select"
+                  value={inviteMaxUses}
+                  onChange={(e) => setInviteMaxUses(e.target.value)}
+                >
+                  <option value="1">1 person (single use)</option>
+                  <option value="5">Up to 5 people</option>
+                  <option value="10">Up to 10 people</option>
+                  <option value="25">Up to 25 people</option>
+                </select>
+              </div>
+
+              <div className="field">
+                <label htmlFor="invite-expiry">Expiration</label>
+                <select
+                  id="invite-expiry"
+                  className="select"
+                  value={inviteExpiryDays}
+                  onChange={(e) => setInviteExpiryDays(e.target.value)}
+                >
+                  <option value="1">1 day</option>
+                  <option value="7">7 days</option>
+                  <option value="30">30 days</option>
+                  <option value="never">No expiration</option>
+                </select>
+              </div>
+            </div>
+
+            <button type="submit" className="btn btn-primary" disabled={creatingInvite || !syncStatus.online}>
+              <Plus size={16} aria-hidden="true" />
+              <span>{creatingInvite ? 'Generating Invite…' : 'Create Invitation'}</span>
+            </button>
+
+            {latestInvite ? (
+              <div className="invite-box" role="status">
+                <div style={{ fontWeight: 600, fontSize: '0.875rem' }}>
+                  Latest Invite Ready {latestInvite.email ? `for ${latestInvite.email}` : '(Open Link)'}
+                </div>
+                <code style={{ fontSize: '0.78rem' }}>{buildInviteUrl(latestInvite.token)}</code>
+                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void copyText(buildInviteUrl(latestInvite.token), 'invite link')}
+                  >
+                    <Copy size={14} aria-hidden="true" />
+                    <span>Copy Invite Link</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void copyText(latestInvite.token, 'invite code')}
+                  >
+                    <Copy size={14} aria-hidden="true" />
+                    <span>Copy Code ({latestInvite.token.slice(0, 8)}…)</span>
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </form>
+        </div>
+
+        {/* Users Management Table */}
+        <div className="card" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <h2 id="admin-users-caption" style={{ margin: 0, fontSize: '1.125rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <Users size={19} aria-hidden="true" />
+              <span>User Accounts ({users.length})</span>
+            </h2>
+          </div>
+
+          <div
+            tabIndex={0}
+            role="region"
+            aria-labelledby="admin-users-caption"
+            className="table-wrapper"
+          >
+            <table className="data-table responsive-admin-table">
+              <thead>
+                <tr>
+                  <th scope="col">User</th>
+                  <th scope="col">Role</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Tasks</th>
+                  <th scope="col">Sessions</th>
+                  <th scope="col">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {users.map((u) => {
+                  const isSelf = u.id === currentUserId;
+                  return (
+                    <tr key={u.id}>
+                      <th scope="row">
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', minInlineSize: 0 }}>
+                          <UserAvatar
+                            avatarUrl={u.avatarUrl}
+                            displayName={u.displayName}
+                            email={u.email}
+                            size={34}
+                          />
+                          <div style={{ minInlineSize: 0 }}>
+                            <div style={{ fontWeight: 600 }}>
+                              {u.displayName || u.email}
+                              {isSelf ? ' (You)' : ''}
+                            </div>
+                            {u.displayName ? (
+                              <div className="field-hint" style={{ fontSize: '0.75rem' }}>
+                                {u.email}
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      </th>
+                      <td data-label="Role">
+                        <span className={`badge ${u.role === 'super_admin' ? 'badge-priority-medium' : 'badge-neutral'}`}>
+                          {u.role === 'super_admin' ? 'Super Admin' : 'User'}
+                        </span>
+                      </td>
+                      <td data-label="Status">
+                        <span className={`badge ${u.isActive ? 'badge-success' : 'badge-overdue'}`}>
+                          {u.isActive ? 'Active' : 'Suspended'}
+                        </span>
+                      </td>
+                      <td data-label="Tasks">
+                        {u.completedCount}/{u.taskCount} done
+                      </td>
+                      <td data-label="Sessions">{u.activeSessionsCount}</td>
+                      <td data-label="Actions">
+                        <div className="admin-actions-row">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => setEditingUser(u)}
+                          >
+                            <Edit3 size={14} aria-hidden="true" />
+                            <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => setPwTargetUser(u)}
+                          >
+                            <KeyRound size={14} aria-hidden="true" />
+                            <span>Password</span>
+                          </button>
+                          {!isSelf ? (
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => void handleToggleUserStatus(u)}
+                            >
+                              {u.isActive ? <ShieldOff size={14} aria-hidden="true" /> : <UserCheck size={14} aria-hidden="true" />}
+                              <span>{u.isActive ? 'Suspend' : 'Activate'}</span>
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => void handleRevokeSessions(u)}
+                            title="Sign out all active sessions for this user"
+                          >
+                            <LogOut size={14} aria-hidden="true" />
+                            <span>Kick</span>
+                          </button>
+                          {!isSelf && u.role !== 'super_admin' ? (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-icon"
+                              aria-label={`Delete ${u.email}`}
+                              onClick={() => setDeletingUser(u)}
+                            >
+                              <Trash2 size={15} aria-hidden="true" />
+                            </button>
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* Invitations List */}
+        <div className="card" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '0.875rem' }}>
+          <h2 style={{ margin: 0, fontSize: '1.125rem' }}>Invitation History ({invites.length})</h2>
+          {invites.length === 0 ? (
+            <p className="field-hint" style={{ margin: 0 }}>
+              No invitations created yet. Create one above to invite users.
+            </p>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.625rem' }}>
+              {invites.map((inv) => {
+                const st = getInviteStatus(inv);
+                const isActive = st.label === 'Active';
+                return (
+                  <div key={inv.id} className="invite-box">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                        <span className={`badge ${st.tone}`}>{st.label}</span>
+                        <strong>{inv.email ? inv.email : 'Open invitation'}</strong>
+                        {inv.note ? <span className="field-hint">· {inv.note}</span> : null}
+                      </div>
+                      <span className="field-hint">
+                        Uses: {inv.usesCount}/{inv.maxUses}
+                        {inv.lastUsedByEmail ? ` · Last used by ${inv.lastUsedByEmail}` : ''}
+                      </span>
+                    </div>
+                    {isActive ? (
+                      <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => void copyText(buildInviteUrl(inv.token), 'invite link')}
+                        >
+                          <Copy size={14} aria-hidden="true" />
+                          <span>Copy Link</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => void copyText(inv.token, 'invite code')}
+                        >
+                          <Copy size={14} aria-hidden="true" />
+                          <span>Copy Code</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => void handleRevokeInvite(inv.id)}
+                        >
+                          <Trash2 size={14} aria-hidden="true" />
+                          <span>Revoke</span>
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Edit User Dialog */}
+      <dialog ref={editUserDialogRef} className="sheet-mobile" aria-labelledby={editUserTitleId} closedby="any">
+        <form onSubmit={handleSaveUserEdit}>
+          <div className="dialog-header">
+            <h1 id={editUserTitleId} className="dialog-title">
+              Edit User Account
+            </h1>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              aria-label="Close edit user dialog"
+              onClick={() => void closeDialogAnimated(editUserDialogRef.current).then(() => setEditingUser(null))}
+            >
+              <X size={20} aria-hidden="true" />
+            </button>
+          </div>
+          <div className="dialog-body">
+            <div className="field">
+              <label htmlFor="admin-edit-name">Display Name</label>
+              <input
+                id="admin-edit-name"
+                type="text"
+                className="input"
+                maxLength={80}
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="admin-edit-email">Email</label>
+              <input
+                id="admin-edit-email"
+                type="email"
+                className="input"
+                required
+                value={editEmail}
+                onChange={(e) => setEditEmail(e.target.value)}
+              />
+            </div>
+            {editingUser && editingUser.id !== currentUserId ? (
+              <label className="checkbox-inline">
+                <input
+                  type="checkbox"
+                  checked={editActive}
+                  onChange={(e) => setEditActive(e.target.checked)}
+                />
+                <span>Account active (uncheck to suspend access)</span>
+              </label>
+            ) : null}
+          </div>
+          <div className="dialog-footer">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void closeDialogAnimated(editUserDialogRef.current).then(() => setEditingUser(null))}
+            >
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={savingUser}>
+              {savingUser ? 'Saving…' : 'Save User'}
+            </button>
+          </div>
+        </form>
+      </dialog>
+
+      {/* Reset User Password Dialog */}
+      <dialog ref={resetPwDialogRef} className="sheet-mobile" aria-labelledby={resetPwTitleId} closedby="any">
+        <form onSubmit={handleResetUserPassword}>
+          <div className="dialog-header">
+            <h1 id={resetPwTitleId} className="dialog-title">
+              Reset User Password
+            </h1>
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon"
+              aria-label="Close reset password dialog"
+              onClick={() => void closeDialogAnimated(resetPwDialogRef.current).then(() => setPwTargetUser(null))}
+            >
+              <X size={20} aria-hidden="true" />
+            </button>
+          </div>
+          <div className="dialog-body">
+            <p style={{ margin: 0 }}>
+              Set a new password for <strong>{pwTargetUser?.email}</strong>. This immediately signs out their existing sessions.
+            </p>
+            <div className="field">
+              <label htmlFor="admin-reset-pw">New Password (min 8 characters)</label>
+              <input
+                id="admin-reset-pw"
+                type="password"
+                className="input"
+                autoComplete="new-password"
+                minLength={8}
+                required
+                value={resetPwValue}
+                onChange={(e) => setResetPwValue(e.target.value)}
+              />
+            </div>
+          </div>
+          <div className="dialog-footer">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void closeDialogAnimated(resetPwDialogRef.current).then(() => setPwTargetUser(null))}
+            >
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={resettingPw || resetPwValue.length < 8}>
+              {resettingPw ? 'Updating…' : 'Set Password'}
+            </button>
+          </div>
+        </form>
+      </dialog>
+
+      {/* Delete User Dialog */}
+      <dialog ref={deleteUserDialogRef} aria-labelledby={deleteUserTitleId} closedby="any">
+        <div className="dialog-header">
+          <h1 id={deleteUserTitleId} className="dialog-title">
+            Delete user account?
+          </h1>
+        </div>
+        <div className="dialog-body">
+          <p style={{ margin: 0 }}>
+            Permanently delete <strong>{deletingUser?.email}</strong> and all of their tasks, categories, projects, and uploaded images? This cannot be undone.
+          </p>
+        </div>
+        <div className="dialog-footer">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            autoFocus
+            onClick={() => void closeDialogAnimated(deleteUserDialogRef.current).then(() => setDeletingUser(null))}
+          >
+            Cancel
+          </button>
+          <button type="button" className="btn btn-danger" disabled={deletingBusy} onClick={() => void handleDeleteUser()}>
+            {deletingBusy ? 'Deleting…' : 'Delete User'}
+          </button>
+        </div>
+      </dialog>
+
+      {/* Confirm DB Restore Dialog */}
+      <dialog ref={restoreDialogRef} aria-labelledby={restoreTitleId} closedby="any">
+        <div className="dialog-header">
+          <h1 id={restoreTitleId} className="dialog-title">
+            Restore SQLite Database?
+          </h1>
+        </div>
+        <div className="dialog-body">
+          <p style={{ margin: 0 }}>
+            Restore server database from <strong>{pendingDbFile?.name}</strong>? A safety backup of the current database will be saved on the server first. Legacy single-user databases are migrated automatically with existing accounts kept as standard users.
+          </p>
+        </div>
+        <div className="dialog-footer">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            autoFocus
+            onClick={() => void closeDialogAnimated(restoreDialogRef.current).then(() => setPendingDbFile(null))}
+          >
+            Cancel
+          </button>
+          <button type="button" className="btn btn-danger" disabled={restoringDb} onClick={() => void confirmRestoreDb()}>
+            {restoringDb ? 'Restoring…' : 'Restore Database'}
+          </button>
+        </div>
+      </dialog>
+    </>
+  );
+}

@@ -1,20 +1,24 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
-import type { DatabaseSync, DbCategory, DbProject, DbTask } from './db.js';
+import type { DatabaseBox, DatabaseSync, DbCategory, DbInvite, DbProject, DbTask } from './db.js';
 import { seedDefaultCategories } from './db.js';
 import {
   checkLoginRateLimit,
   clearLoginRateLimit,
   createSession,
-  getOwnerUser,
   getSessionContext,
+  getUserByEmail,
+  getUserById,
+  getUserCount,
   hashPassword,
+  hasSuperAdmin,
   isValidEmail,
   normalizeEmail,
   recordFailedLogin,
   revokeAllUserSessions,
   revokeOtherSessions,
   revokeSession,
+  serializeUserAccount,
   SESSION_COOKIE_NAME,
   verifyPassword,
 } from './auth.js';
@@ -26,14 +30,16 @@ import {
 } from './date.js';
 import { ensureRolloverForDate } from './rollover.js';
 import { computeAnalytics, type AnalyticsPeriod } from './analytics.js';
+import { importUserBackupJson } from './backup.js';
+import { registerAdminRoutes, type AdminRouteVariables } from './adminRoutes.js';
+import {
+  createSqliteImageStorage,
+  type ImageRecordRow,
+  type ImageStorage,
+  type StoredImageMeta,
+} from './imageStorage.js';
 
-type AppVariables = {
-  userId: number;
-  userEmail: string;
-  sessionId: string;
-  clientToday: string;
-  clientTz: string;
-};
+type AppVariables = AdminRouteVariables;
 
 const VALID_PRIORITIES = new Set(['low', 'medium', 'high', 'urgent']);
 const VALID_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
@@ -73,6 +79,8 @@ function serializeTask(row: TaskRowWithRelations) {
     description: row.description,
     imageId: row.image_id,
     imageUrl: row.image_id ? `/api/images/${row.image_id}` : null,
+    completionImageId: row.completion_image_id ?? null,
+    completionImageUrl: row.completion_image_id ? `/api/images/${row.completion_image_id}` : null,
     scheduledDate: row.scheduled_date,
     deadline: row.deadline,
     priority: row.priority,
@@ -123,13 +131,31 @@ function fetchTaskById(db: DatabaseSync, userId: number, taskId: string) {
   return row ? serializeTask(row) : null;
 }
 
-function cleanupOrphanImage(db: DatabaseSync, userId: number, imageId: string | null): void {
+async function cleanupOrphanImage(
+  db: DatabaseSync,
+  userId: number,
+  imageId: string | null,
+  imageStorage: ImageStorage,
+): Promise<void> {
   if (!imageId) return;
-  const row = db
-    .prepare('SELECT COUNT(*) AS cnt FROM tasks WHERE image_id = ? AND user_id = ?')
-    .get(imageId, userId) as { cnt: number };
-  if (row.cnt === 0) {
+  const taskRef = db
+    .prepare(
+      'SELECT COUNT(*) AS cnt FROM tasks WHERE user_id = ? AND (image_id = ? OR completion_image_id = ?)',
+    )
+    .get(userId, imageId, imageId) as { cnt: number };
+  const avatarRef = db
+    .prepare('SELECT COUNT(*) AS cnt FROM users WHERE id = ? AND avatar_image_id = ?')
+    .get(userId, imageId) as { cnt: number };
+  if (taskRef.cnt === 0 && avatarRef.cnt === 0) {
+    const row = db
+      .prepare('SELECT storage_backend, s3_key FROM images WHERE id = ? AND user_id = ?')
+      .get(imageId, userId) as { storage_backend: string | null; s3_key: string | null } | undefined;
     db.prepare('DELETE FROM images WHERE id = ? AND user_id = ?').run(imageId, userId);
+    if (row) {
+      await imageStorage.deleteImage(row).catch((err) => {
+        console.warn('[images] Failed to delete orphan S3 object:', err);
+      });
+    }
   }
 }
 
@@ -206,7 +232,28 @@ function listProjects(db: DatabaseSync, userId: number) {
   }));
 }
 
-export function createApp(db: DatabaseSync) {
+function validateInviteRow(invite: DbInvite | undefined): { valid: boolean; reason?: string } {
+  if (!invite) return { valid: false, reason: 'Invitation link or code was not found.' };
+  if (invite.revoked_at) return { valid: false, reason: 'This invitation has been revoked.' };
+  if (invite.uses_count >= invite.max_uses) {
+    return { valid: false, reason: 'This invitation has already been used.' };
+  }
+  if (invite.expires_at && invite.expires_at <= new Date().toISOString()) {
+    return { valid: false, reason: 'This invitation has expired.' };
+  }
+  return { valid: true };
+}
+
+export function createApp(
+  dbOrBox: DatabaseSync | DatabaseBox,
+  options?: { imageStorage?: ImageStorage },
+) {
+  const box: DatabaseBox =
+    'db' in dbOrBox && 'dbPath' in dbOrBox
+      ? dbOrBox
+      : { db: dbOrBox, dbPath: dbOrBox.name || ':memory:' };
+  const imageStorage = options?.imageStorage ?? createSqliteImageStorage();
+
   const app = new Hono<{ Variables: AppVariables }>();
 
   // Security and privacy headers on every API response
@@ -220,30 +267,48 @@ export function createApp(db: DatabaseSync) {
     }
   });
 
-  // --- Public auth status / setup / login / logout ---
+  // --- Public auth status / super-admin setup / invite signup / login / logout ---
   app.get('/api/auth/status', (c) => {
-    const owner = getOwnerUser(db);
-    if (!owner) {
-      return c.json({ initialized: false, authenticated: false, user: null });
-    }
+    const db = box.db;
+    const adminExists = hasSuperAdmin(db);
+    const userCount = getUserCount(db);
     const rawToken = getCookie(c, SESSION_COOKIE_NAME);
     const session = getSessionContext(db, rawToken);
     if (!session) {
-      return c.json({ initialized: true, authenticated: false, user: null });
+      return c.json({
+        initialized: adminExists,
+        hasSuperAdmin: adminExists,
+        userCount,
+        authenticated: false,
+        user: null,
+      });
+    }
+    const userRow = getUserById(db, session.userId);
+    if (!userRow) {
+      return c.json({
+        initialized: adminExists,
+        hasSuperAdmin: adminExists,
+        userCount,
+        authenticated: false,
+        user: null,
+      });
     }
     return c.json({
-      initialized: true,
+      initialized: adminExists,
+      hasSuperAdmin: adminExists,
+      userCount,
       authenticated: true,
-      user: { email: session.email },
+      user: serializeUserAccount(userRow),
     });
   });
 
-  app.post('/api/auth/setup', async (c) => {
-    if (getOwnerUser(db)) {
-      return c.json({ error: 'Workspace is already initialized for a single owner.' }, 403);
+  async function handleSuperAdminSetup(c: Context<{ Variables: AppVariables }>) {
+    const db = box.db;
+    if (hasSuperAdmin(db)) {
+      return c.json({ error: 'Super admin account is already initialized.' }, 403);
     }
 
-    let body: { email?: unknown; password?: unknown };
+    let body: { email?: unknown; password?: unknown; displayName?: unknown };
     try {
       body = await c.req.json();
     } catch {
@@ -252,6 +317,7 @@ export function createApp(db: DatabaseSync) {
 
     const email = typeof body.email === 'string' ? normalizeEmail(body.email) : '';
     const password = typeof body.password === 'string' ? body.password : '';
+    const displayName = typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : '';
 
     if (!isValidEmail(email)) {
       return c.json({ error: 'Please enter a valid email address.' }, 400);
@@ -262,25 +328,41 @@ export function createApp(db: DatabaseSync) {
 
     const nowIso = new Date().toISOString();
     const passwordHash = hashPassword(password);
+    let newUserId = 0;
 
     db.exec('BEGIN IMMEDIATE');
     try {
-      if (getOwnerUser(db)) {
+      if (hasSuperAdmin(db)) {
         db.exec('ROLLBACK');
-        return c.json({ error: 'Workspace is already initialized.' }, 403);
+        return c.json({ error: 'Super admin account is already initialized.' }, 403);
       }
-      db.prepare(
-        `INSERT INTO users (id, email, password_hash, created_at, updated_at)
-         VALUES (1, ?, ?, ?, ?)`,
-      ).run(email, passwordHash, nowIso, nowIso);
-      seedDefaultCategories(db, 1);
+      if (getUserByEmail(db, email)) {
+        db.exec('ROLLBACK');
+        return c.json(
+          {
+            error:
+              'That email belongs to an existing user account. Existing users are retained as standard users — choose a separate email for the new Super Admin.',
+          },
+          409,
+        );
+      }
+
+      const result = db
+        .prepare(
+          `INSERT INTO users (email, password_hash, role, display_name, avatar_image_id, is_active, created_at, updated_at)
+           VALUES (?, ?, 'super_admin', ?, NULL, 1, ?, ?)`,
+        )
+        .run(email, passwordHash, displayName, nowIso, nowIso);
+      newUserId = Number(result.lastInsertRowid);
+      seedDefaultCategories(db, newUserId);
       db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
     }
 
-    const session = createSession(db, 1, c.req.header('user-agent') ?? '');
+    const userRow = getUserById(db, newUserId)!;
+    const session = createSession(db, newUserId, c.req.header('user-agent') ?? '');
     setCookie(c, SESSION_COOKIE_NAME, session.token, {
       httpOnly: true,
       sameSite: 'Lax',
@@ -289,12 +371,119 @@ export function createApp(db: DatabaseSync) {
       expires: new Date(session.expiresAt),
     });
 
-    return c.json({ user: { email } }, 201);
+    return c.json({ user: serializeUserAccount(userRow) }, 201);
+  }
+
+  app.post('/api/auth/setup', handleSuperAdminSetup);
+  app.post('/api/auth/setup-super-admin', handleSuperAdminSetup);
+
+  app.get('/api/auth/invite/:token', (c) => {
+    const db = box.db;
+    const token = c.req.param('token').trim();
+    const invite = db.prepare('SELECT * FROM invites WHERE token = ?').get(token) as
+      | DbInvite
+      | undefined;
+    const check = validateInviteRow(invite);
+    if (!check.valid || !invite) {
+      return c.json({ valid: false, error: check.reason }, invite ? 410 : 404);
+    }
+    return c.json({
+      valid: true,
+      emailLocked: invite.email,
+      note: invite.note,
+    });
+  });
+
+  app.post('/api/auth/signup', async (c) => {
+    const db = box.db;
+    let body: { token?: unknown; email?: unknown; password?: unknown; displayName?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON request body.' }, 400);
+    }
+
+    const token = typeof body.token === 'string' ? body.token.trim() : '';
+    const emailInput = typeof body.email === 'string' ? normalizeEmail(body.email) : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+    const displayName =
+      typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : '';
+
+    if (!token) {
+      return c.json({ error: 'An invitation code or link is required to create an account.' }, 400);
+    }
+    if (!isValidEmail(emailInput)) {
+      return c.json({ error: 'Please enter a valid email address.' }, 400);
+    }
+    if (password.length < 8 || password.length > 256) {
+      return c.json({ error: 'Password must be between 8 and 256 characters.' }, 400);
+    }
+
+    const nowIso = new Date().toISOString();
+    const passwordHash = hashPassword(password);
+    let createdUserId = 0;
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const invite = db.prepare('SELECT * FROM invites WHERE token = ?').get(token) as
+        | DbInvite
+        | undefined;
+      const check = validateInviteRow(invite);
+      if (!check.valid || !invite) {
+        db.exec('ROLLBACK');
+        return c.json({ error: check.reason ?? 'Invalid invitation.' }, invite ? 410 : 404);
+      }
+      if (invite.email && normalizeEmail(invite.email) !== emailInput) {
+        db.exec('ROLLBACK');
+        return c.json(
+          { error: `This invitation is reserved for ${invite.email}.` },
+          403,
+        );
+      }
+      if (getUserByEmail(db, emailInput)) {
+        db.exec('ROLLBACK');
+        return c.json({ error: 'An account with this email already exists.' }, 409);
+      }
+
+      const result = db
+        .prepare(
+          `INSERT INTO users (email, password_hash, role, display_name, avatar_image_id, is_active, created_at, updated_at)
+           VALUES (?, ?, 'user', ?, NULL, 1, ?, ?)`,
+        )
+        .run(emailInput, passwordHash, displayName, nowIso, nowIso);
+      createdUserId = Number(result.lastInsertRowid);
+      seedDefaultCategories(db, createdUserId);
+
+      db.prepare(
+        `UPDATE invites
+         SET uses_count = uses_count + 1,
+             last_used_by_email = ?,
+             last_used_at = ?
+         WHERE id = ?`,
+      ).run(emailInput, nowIso, invite.id);
+
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    const userRow = getUserById(db, createdUserId)!;
+    const session = createSession(db, createdUserId, c.req.header('user-agent') ?? '');
+    setCookie(c, SESSION_COOKIE_NAME, session.token, {
+      httpOnly: true,
+      sameSite: 'Lax',
+      secure: isHttpsRequest(c.req.url, c.req.header('x-forwarded-proto')),
+      path: '/',
+      expires: new Date(session.expiresAt),
+    });
+
+    return c.json({ user: serializeUserAccount(userRow) }, 201);
   });
 
   app.post('/api/auth/login', async (c) => {
-    const owner = getOwnerUser(db);
-    if (!owner) {
+    const db = box.db;
+    if (getUserCount(db) === 0) {
       return c.json({ error: 'Workspace has not been initialized yet.' }, 400);
     }
 
@@ -317,15 +506,19 @@ export function createApp(db: DatabaseSync) {
     const email = typeof body.email === 'string' ? normalizeEmail(body.email) : '';
     const password = typeof body.password === 'string' ? body.password : '';
 
-    const emailMatch = email === owner.email;
-    const passwordValid = verifyPassword(password, owner.password_hash);
-    if (!emailMatch || !passwordValid) {
+    const user = getUserByEmail(db, email);
+    const passwordValid = user ? verifyPassword(password, user.password_hash) : false;
+    if (!user || !passwordValid) {
       recordFailedLogin(rateKey);
       return c.json({ error: 'Invalid email or password.' }, 401);
     }
 
+    if (!user.is_active) {
+      return c.json({ error: 'Your account has been suspended by the administrator.' }, 403);
+    }
+
     clearLoginRateLimit(rateKey);
-    const session = createSession(db, owner.id, c.req.header('user-agent') ?? '');
+    const session = createSession(db, user.id, c.req.header('user-agent') ?? '');
     setCookie(c, SESSION_COOKIE_NAME, session.token, {
       httpOnly: true,
       sameSite: 'Lax',
@@ -335,12 +528,13 @@ export function createApp(db: DatabaseSync) {
     });
 
     const clientToday = getClientToday(c.req.header('x-client-date'));
-    ensureRolloverForDate(db, owner.id, clientToday);
+    ensureRolloverForDate(db, user.id, clientToday);
 
-    return c.json({ user: { email: owner.email } });
+    return c.json({ user: serializeUserAccount(user) });
   });
 
   app.post('/api/auth/logout', (c) => {
+    const db = box.db;
     const rawToken = getCookie(c, SESSION_COOKIE_NAME);
     revokeSession(db, rawToken);
     deleteCookie(c, SESSION_COOKIE_NAME, { path: '/' });
@@ -349,6 +543,7 @@ export function createApp(db: DatabaseSync) {
 
   // --- Private area guard for all remaining /api/* routes ---
   app.use('/api/*', async (c, next) => {
+    const db = box.db;
     const rawToken = getCookie(c, SESSION_COOKIE_NAME);
     const session = getSessionContext(db, rawToken);
     if (!session) {
@@ -356,14 +551,64 @@ export function createApp(db: DatabaseSync) {
     }
     c.set('userId', session.userId);
     c.set('userEmail', session.email);
+    c.set('userRole', session.role);
     c.set('sessionId', session.sessionId);
     c.set('clientToday', getClientToday(c.req.header('x-client-date')));
     c.set('clientTz', c.req.header('x-client-tz') ?? 'UTC');
     await next();
   });
 
-  // --- Private Account / Password Management ---
+  // --- Private Account / Profile / Password Management ---
+  async function handleProfileUpdate(c: Context<{ Variables: AppVariables }>) {
+    const db = box.db;
+    const userId = c.get('userId');
+    const current = getUserById(db, userId);
+    if (!current) {
+      return c.json({ error: 'User not found.' }, 404);
+    }
+
+    let body: { displayName?: unknown; avatarImageId?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON request body.' }, 400);
+    }
+
+    const displayName =
+      typeof body.displayName === 'string'
+        ? body.displayName.trim().slice(0, 80)
+        : current.display_name;
+
+    let avatarImageId = current.avatar_image_id;
+    if (body.avatarImageId === null || body.avatarImageId === '') {
+      avatarImageId = null;
+    } else if (typeof body.avatarImageId === 'string') {
+      const img = db
+        .prepare('SELECT id FROM images WHERE id = ? AND user_id = ?')
+        .get(body.avatarImageId, userId);
+      if (!img) {
+        return c.json({ error: 'Uploaded profile image was not found.' }, 400);
+      }
+      avatarImageId = body.avatarImageId;
+    }
+
+    db.prepare(
+      'UPDATE users SET display_name = ?, avatar_image_id = ?, updated_at = ? WHERE id = ?',
+    ).run(displayName, avatarImageId, new Date().toISOString(), userId);
+
+    if (current.avatar_image_id && current.avatar_image_id !== avatarImageId) {
+      await cleanupOrphanImage(db, userId, current.avatar_image_id, imageStorage);
+    }
+
+    const updated = getUserById(db, userId)!;
+    return c.json({ user: serializeUserAccount(updated) });
+  }
+
+  app.patch('/api/auth/profile', handleProfileUpdate);
+  app.put('/api/auth/profile', handleProfileUpdate);
+
   app.put('/api/auth/password', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const sessionId = c.get('sessionId');
     let body: { currentPassword?: unknown; newPassword?: unknown };
@@ -376,8 +621,8 @@ export function createApp(db: DatabaseSync) {
     const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
     const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
 
-    const owner = getOwnerUser(db);
-    if (!owner || !verifyPassword(currentPassword, owner.password_hash)) {
+    const currentUser = getUserById(db, userId);
+    if (!currentUser || !verifyPassword(currentPassword, currentUser.password_hash)) {
       return c.json({ error: 'Current password is incorrect.' }, 400);
     }
     if (newPassword.length < 8 || newPassword.length > 256) {
@@ -399,6 +644,7 @@ export function createApp(db: DatabaseSync) {
   });
 
   app.put('/api/auth/email', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     let body: { currentPassword?: unknown; newEmail?: unknown };
     try {
@@ -410,12 +656,16 @@ export function createApp(db: DatabaseSync) {
     const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
     const newEmail = typeof body.newEmail === 'string' ? normalizeEmail(body.newEmail) : '';
 
-    const owner = getOwnerUser(db);
-    if (!owner || !verifyPassword(currentPassword, owner.password_hash)) {
+    const currentUser = getUserById(db, userId);
+    if (!currentUser || !verifyPassword(currentPassword, currentUser.password_hash)) {
       return c.json({ error: 'Current password is incorrect.' }, 400);
     }
     if (!isValidEmail(newEmail)) {
       return c.json({ error: 'Please enter a valid email address.' }, 400);
+    }
+    const existing = getUserByEmail(db, newEmail);
+    if (existing && existing.id !== userId) {
+      return c.json({ error: 'That email address is already registered.' }, 409);
     }
 
     db.prepare('UPDATE users SET email = ?, updated_at = ? WHERE id = ?').run(
@@ -423,23 +673,30 @@ export function createApp(db: DatabaseSync) {
       new Date().toISOString(),
       userId,
     );
-    return c.json({ user: { email: newEmail } });
+    const updated = getUserById(db, userId)!;
+    return c.json({ user: serializeUserAccount(updated) });
   });
 
   app.post('/api/auth/logout-all', (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     revokeAllUserSessions(db, userId);
     deleteCookie(c, SESSION_COOKIE_NAME, { path: '/' });
     return c.json({ ok: true });
   });
 
+  // --- Super Admin Area ---
+  registerAdminRoutes(app, () => box, imageStorage);
+
   // --- Categories ---
   app.get('/api/categories', (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     return c.json({ categories: listCategories(db, userId) });
   });
 
   app.post('/api/categories', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     let body: { id?: unknown; name?: unknown; color?: unknown; icon?: unknown };
     try {
@@ -499,6 +756,7 @@ export function createApp(db: DatabaseSync) {
   });
 
   app.patch('/api/categories/:id', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const id = c.req.param('id');
     const existing = db
@@ -548,6 +806,7 @@ export function createApp(db: DatabaseSync) {
   });
 
   app.delete('/api/categories/:id', (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const id = c.req.param('id');
     const reassignTo = c.req.query('reassignTo') || null;
@@ -604,11 +863,13 @@ export function createApp(db: DatabaseSync) {
 
   // --- Projects ---
   app.get('/api/projects', (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     return c.json({ projects: listProjects(db, userId) });
   });
 
   app.post('/api/projects', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     let body: { id?: unknown; name?: unknown; color?: unknown; description?: unknown; categoryId?: unknown };
     try {
@@ -683,6 +944,7 @@ export function createApp(db: DatabaseSync) {
   });
 
   app.patch('/api/projects/:id', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const id = c.req.param('id');
     const existing = db
@@ -744,7 +1006,6 @@ export function createApp(db: DatabaseSync) {
         'UPDATE projects SET name = ?, color = ?, description = ?, category_id = ? WHERE id = ? AND user_id = ?',
       ).run(name, color, description, categoryId, id, userId);
 
-      // Keep all tasks belonging to this project aligned with the project's category
       db.prepare('UPDATE tasks SET category_id = ? WHERE project_id = ? AND user_id = ?').run(
         categoryId,
         id,
@@ -770,6 +1031,7 @@ export function createApp(db: DatabaseSync) {
   });
 
   app.delete('/api/projects/:id', (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const id = c.req.param('id');
     const reassignTo = c.req.query('reassignTo') || null;
@@ -812,6 +1074,7 @@ export function createApp(db: DatabaseSync) {
 
   // --- Private Image Uploads & Retrieval ---
   app.post('/api/images', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     let form: FormData;
     try {
@@ -850,41 +1113,97 @@ export function createApp(db: DatabaseSync) {
     const id = clientImageId ?? crypto.randomUUID();
     const safeName = (file.name || 'image').replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 80);
 
-    db.prepare(
-      `INSERT INTO images (id, user_id, mime_type, filename, data, size_bytes, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(id, userId, file.type, safeName, buffer, buffer.byteLength, new Date().toISOString());
+    let stored: StoredImageMeta;
+    try {
+      stored = await imageStorage.saveImage({
+        userId,
+        imageId: id,
+        bytes: buffer,
+        mimeType: file.type,
+        filename: safeName,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to store image.';
+      const status = /input|unsupported|corrupt|invalid|webp|image/i.test(msg)
+        ? 400
+        : imageStorage.mode === 's3'
+          ? 502
+          : 400;
+      return c.json({ error: msg }, status);
+    }
+
+    try {
+      db.prepare(
+        `INSERT INTO images (
+           id, user_id, mime_type, filename, data, size_bytes, created_at, storage_backend, s3_key
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        id,
+        userId,
+        stored.mimeType,
+        stored.filename,
+        stored.data,
+        stored.sizeBytes,
+        new Date().toISOString(),
+        stored.storageBackend,
+        stored.s3Key,
+      );
+    } catch (err) {
+      await imageStorage
+        .deleteImage({ storage_backend: stored.storageBackend, s3_key: stored.s3Key })
+        .catch(() => {});
+      throw err;
+    }
 
     return c.json(
       {
         imageId: id,
         imageUrl: `/api/images/${id}`,
-        mimeType: file.type,
-        sizeBytes: buffer.byteLength,
+        mimeType: stored.mimeType,
+        sizeBytes: stored.sizeBytes,
       },
       201,
     );
   });
 
-  app.get('/api/images/:id', (c) => {
+  app.get('/api/images/:id', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
+    const userRole = c.get('userRole');
     const id = c.req.param('id');
-    const row = db
-      .prepare('SELECT mime_type, data FROM images WHERE id = ? AND user_id = ?')
-      .get(id, userId) as { mime_type: string; data: Uint8Array } | undefined;
+    let row = db
+      .prepare('SELECT storage_backend, s3_key, mime_type, data FROM images WHERE id = ? AND user_id = ?')
+      .get(id, userId) as ImageRecordRow | undefined;
+
+    if (!row && userRole === 'super_admin') {
+      row = db
+        .prepare(
+          `SELECT i.storage_backend, i.s3_key, i.mime_type, i.data
+           FROM images i
+           JOIN users u ON u.avatar_image_id = i.id
+           WHERE i.id = ?`,
+        )
+        .get(id) as ImageRecordRow | undefined;
+    }
 
     if (!row) {
       return c.json({ error: 'Image not found.' }, 404);
     }
 
-    c.header('Content-Type', row.mime_type);
+    const resolved = await imageStorage.readImage(row);
+    if (!resolved) {
+      return c.json({ error: 'Image not found.' }, 404);
+    }
+
+    c.header('Content-Type', resolved.mimeType);
     c.header('Cache-Control', 'private, max-age=31536000, immutable');
     c.header('X-Content-Type-Options', 'nosniff');
-    return c.body(new Uint8Array(row.data));
+    return c.body(new Uint8Array(resolved.data));
   });
 
   // --- Tasks ---
   app.get('/api/tasks', (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const clientToday = c.get('clientToday');
     const rolledCount = ensureRolloverForDate(db, userId, clientToday);
@@ -929,6 +1248,7 @@ export function createApp(db: DatabaseSync) {
   });
 
   app.post('/api/tasks', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const clientToday = c.get('clientToday');
     let body: Record<string, unknown>;
@@ -1015,11 +1335,11 @@ export function createApp(db: DatabaseSync) {
 
     db.prepare(
       `INSERT INTO tasks (
-        id, user_id, title, description, image_id, scheduled_date, deadline,
+        id, user_id, title, description, image_id, completion_image_id, scheduled_date, deadline,
         priority, category_id, project_id, estimated_minutes, auto_rollover, status,
         completed_at, completion_note, root_task_id, origin_date,
         carried_from_task_id, carried_to_task_id, sort_order, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, '', ?, ?, NULL, NULL, 0, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, '', ?, ?, NULL, NULL, 0, ?, ?)`,
     ).run(
       id,
       userId,
@@ -1044,6 +1364,7 @@ export function createApp(db: DatabaseSync) {
   });
 
   app.patch('/api/tasks/:id', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const id = c.req.param('id');
     const existing = db
@@ -1128,6 +1449,17 @@ export function createApp(db: DatabaseSync) {
       imageId = body.imageId;
     }
 
+    let completionImageId = existing.completion_image_id ?? null;
+    if (body.completionImageId === null || body.completionImageId === '') {
+      completionImageId = null;
+    } else if (typeof body.completionImageId === 'string') {
+      const img = db
+        .prepare('SELECT id FROM images WHERE id = ? AND user_id = ?')
+        .get(body.completionImageId, userId);
+      if (!img) return c.json({ error: 'Completion image not found.' }, 400);
+      completionImageId = body.completionImageId;
+    }
+
     let estimatedMinutes = existing.estimated_minutes;
     if (body.estimatedMinutes === null) {
       estimatedMinutes = null;
@@ -1147,7 +1479,7 @@ export function createApp(db: DatabaseSync) {
     const nowIso = new Date().toISOString();
     db.prepare(
       `UPDATE tasks
-       SET title = ?, description = ?, image_id = ?, scheduled_date = ?, deadline = ?,
+       SET title = ?, description = ?, image_id = ?, completion_image_id = ?, scheduled_date = ?, deadline = ?,
            priority = ?, category_id = ?, project_id = ?, estimated_minutes = ?, auto_rollover = ?,
            completion_note = ?, updated_at = ?
        WHERE id = ? AND user_id = ?`,
@@ -1155,6 +1487,7 @@ export function createApp(db: DatabaseSync) {
       title,
       description,
       imageId,
+      completionImageId,
       scheduledDate,
       deadline,
       priority,
@@ -1169,13 +1502,17 @@ export function createApp(db: DatabaseSync) {
     );
 
     if (existing.image_id && existing.image_id !== imageId) {
-      cleanupOrphanImage(db, userId, existing.image_id);
+      await cleanupOrphanImage(db, userId, existing.image_id, imageStorage);
+    }
+    if (existing.completion_image_id && existing.completion_image_id !== completionImageId) {
+      await cleanupOrphanImage(db, userId, existing.completion_image_id, imageStorage);
     }
 
     return c.json({ task: fetchTaskById(db, userId, id) });
   });
 
   app.post('/api/tasks/:id/complete', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const id = c.req.param('id');
     const existing = db
@@ -1186,10 +1523,25 @@ export function createApp(db: DatabaseSync) {
     }
 
     let completionNote = existing.completion_note;
+    let completionImageId = existing.completion_image_id ?? null;
     try {
-      const body = (await c.req.json()) as { completionNote?: unknown };
+      const body = (await c.req.json()) as {
+        completionNote?: unknown;
+        completionImageId?: unknown;
+      };
       if (typeof body.completionNote === 'string') {
         completionNote = body.completionNote.slice(0, 4000);
+      }
+      if (body.completionImageId === null || body.completionImageId === '') {
+        completionImageId = null;
+      } else if (typeof body.completionImageId === 'string') {
+        const img = db
+          .prepare('SELECT id FROM images WHERE id = ? AND user_id = ?')
+          .get(body.completionImageId, userId);
+        if (!img) {
+          return c.json({ error: 'Completion image not found.' }, 400);
+        }
+        completionImageId = body.completionImageId;
       }
     } catch {
       // Optional body
@@ -1203,9 +1555,14 @@ export function createApp(db: DatabaseSync) {
        SET status = 'completed',
            completed_at = ?,
            completion_note = ?,
+           completion_image_id = ?,
            updated_at = ?
        WHERE id = ? AND user_id = ?`,
-    ).run(completedAt, completionNote, nowIso, id, userId);
+    ).run(completedAt, completionNote, completionImageId, nowIso, id, userId);
+
+    if (existing.completion_image_id && existing.completion_image_id !== completionImageId) {
+      await cleanupOrphanImage(db, userId, existing.completion_image_id, imageStorage);
+    }
 
     return c.json({
       task: fetchTaskById(db, userId, id),
@@ -1214,6 +1571,7 @@ export function createApp(db: DatabaseSync) {
   });
 
   app.post('/api/tasks/:id/undo-complete', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const id = c.req.param('id');
     const existing = db
@@ -1247,6 +1605,7 @@ export function createApp(db: DatabaseSync) {
   });
 
   app.post('/api/tasks/:id/reschedule', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const id = c.req.param('id');
     const existing = db
@@ -1289,7 +1648,6 @@ export function createApp(db: DatabaseSync) {
 
     const nowIso = new Date().toISOString();
 
-    // If task is currently pending, move it directly to the new date & new deadline
     if (existing.status === 'pending') {
       db.prepare(
         `UPDATE tasks
@@ -1302,7 +1660,6 @@ export function createApp(db: DatabaseSync) {
       return c.json({ task: fetchTaskById(db, userId, id), mode: 'moved' });
     }
 
-    // If task was rolled over earlier, check if there is an active pending descendant in the chain
     const rootId = existing.root_task_id ?? existing.id;
     const activeDescendant = db
       .prepare(
@@ -1324,15 +1681,14 @@ export function createApp(db: DatabaseSync) {
       return c.json({ task: fetchTaskById(db, userId, activeDescendant.id), mode: 'moved_active' });
     }
 
-    // Otherwise create a fresh pending task for that date
     const newId = clientNewId ?? crypto.randomUUID();
     db.prepare(
       `INSERT INTO tasks (
-        id, user_id, title, description, image_id, scheduled_date, deadline,
+        id, user_id, title, description, image_id, completion_image_id, scheduled_date, deadline,
         priority, category_id, project_id, estimated_minutes, auto_rollover, status,
         completed_at, completion_note, root_task_id, origin_date,
         carried_from_task_id, carried_to_task_id, sort_order, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, '', ?, ?, ?, NULL, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, '', ?, ?, ?, NULL, ?, ?, ?)`,
     ).run(
       newId,
       userId,
@@ -1357,12 +1713,15 @@ export function createApp(db: DatabaseSync) {
     return c.json({ task: fetchTaskById(db, userId, newId), mode: 'created' }, 201);
   });
 
-  app.delete('/api/tasks/:id', (c) => {
+  app.delete('/api/tasks/:id', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const id = c.req.param('id');
     const existing = db
-      .prepare('SELECT id, image_id FROM tasks WHERE id = ? AND user_id = ?')
-      .get(id, userId) as { id: string; image_id: string | null } | undefined;
+      .prepare('SELECT id, image_id, completion_image_id FROM tasks WHERE id = ? AND user_id = ?')
+      .get(id, userId) as
+      | { id: string; image_id: string | null; completion_image_id: string | null }
+      | undefined;
 
     if (!existing) {
       return c.json({ error: 'Task not found.' }, 404);
@@ -1370,13 +1729,17 @@ export function createApp(db: DatabaseSync) {
 
     db.prepare('DELETE FROM tasks WHERE id = ? AND user_id = ?').run(id, userId);
     if (existing.image_id) {
-      cleanupOrphanImage(db, userId, existing.image_id);
+      await cleanupOrphanImage(db, userId, existing.image_id, imageStorage);
+    }
+    if (existing.completion_image_id) {
+      await cleanupOrphanImage(db, userId, existing.completion_image_id, imageStorage);
     }
     return c.json({ ok: true });
   });
 
   // --- Calendar Month Summary ---
   app.get('/api/calendar', (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const clientToday = c.get('clientToday');
     ensureRolloverForDate(db, userId, clientToday);
@@ -1450,7 +1813,7 @@ export function createApp(db: DatabaseSync) {
       month: ym.toString(),
       today: clientToday,
       daysInMonth: ym.daysInMonth,
-      firstWeekday: ym.toPlainDate({ day: 1 }).dayOfWeek, // 1=Mon..7=Sun
+      firstWeekday: ym.toPlainDate({ day: 1 }).dayOfWeek,
       summary: {
         total: monthTotal,
         completed: monthCompleted,
@@ -1464,6 +1827,7 @@ export function createApp(db: DatabaseSync) {
 
   // --- Reporting & Growth Analytics ---
   app.get('/api/analytics', (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const clientToday = c.get('clientToday');
     const clientTz = c.get('clientTz');
@@ -1481,6 +1845,7 @@ export function createApp(db: DatabaseSync) {
 
   // --- Full Offline Sync Snapshot ---
   app.get('/api/sync/snapshot', (c) => {
+    const db = box.db;
     const userId = c.get('userId');
     const clientToday = c.get('clientToday');
     const rolledOverThisCheck = ensureRolloverForDate(db, userId, clientToday);
@@ -1514,15 +1879,14 @@ export function createApp(db: DatabaseSync) {
     });
   });
 
-  // --- Personal Data Export (Privacy / Portability) ---
-  app.get('/api/export', (c) => {
+  // --- Personal Data Export & Restore (Privacy / Portability) ---
+  app.get('/api/export', async (c) => {
+    const db = box.db;
     const userId = c.get('userId');
-    const categories = db
-      .prepare('SELECT id, name, color, icon, sort_order, created_at FROM categories WHERE user_id = ?')
-      .all(userId);
-    const projects = db
-      .prepare('SELECT id, category_id, name, color, description, sort_order, created_at FROM projects WHERE user_id = ?')
-      .all(userId);
+    const includeImages = c.req.query('includeImages') !== '0';
+
+    const categories = listCategories(db, userId);
+    const projects = listProjects(db, userId);
     const tasks = db
       .prepare(
         `SELECT t.*,
@@ -1536,13 +1900,55 @@ export function createApp(db: DatabaseSync) {
       )
       .all(userId) as unknown as TaskRowWithRelations[];
 
+    const images: Array<{ id: string; mimeType: string; filename: string; dataBase64: string }> = [];
+    if (includeImages) {
+      const imgRows = db
+        .prepare('SELECT id, storage_backend, s3_key, mime_type, filename, data FROM images WHERE user_id = ?')
+        .all(userId) as Array<ImageRecordRow & { id: string; filename: string }>;
+      for (const row of imgRows) {
+        const resolved = await imageStorage.readImage(row);
+        if (!resolved || resolved.data.byteLength === 0) continue;
+        images.push({
+          id: row.id,
+          mimeType: resolved.mimeType,
+          filename: row.filename,
+          dataBase64: Buffer.from(resolved.data).toString('base64'),
+        });
+      }
+    }
+
     return c.json({
       exportedAt: new Date().toISOString(),
       app: 'MyTasks',
       categories,
       projects,
       tasks: tasks.map(serializeTask),
+      images,
     });
+  });
+
+  app.post('/api/import', async (c) => {
+    const db = box.db;
+    const userId = c.get('userId');
+    let body: { data?: unknown; mode?: unknown } | Record<string, unknown>;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON backup payload.' }, 400);
+    }
+
+    const mode = body.mode === 'replace' ? 'replace' : 'merge';
+    const payload = 'data' in body && body.data ? body.data : body;
+
+    try {
+      const stats = await importUserBackupJson(db, userId, payload, mode, imageStorage);
+      return c.json({ ok: true, mode, ...stats });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Failed to import JSON backup.' },
+        400,
+      );
+    }
   });
 
   return app;

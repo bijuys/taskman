@@ -3,7 +3,7 @@
  * camera photos (often 6-12 MB) upload quickly and fit cleanly within limits.
  */
 export async function prepareImageForUpload(file: File): Promise<File> {
-  if (file.type === 'image/gif' || file.size <= 350 * 1024) {
+  if (file.type === 'image/gif' || (file.type === 'image/webp' && file.size <= 350 * 1024)) {
     return file;
   }
 
@@ -22,12 +22,14 @@ export async function prepareImageForUpload(file: File): Promise<File> {
 
     ctx.drawImage(bitmap, 0, 0, targetWidth, targetHeight);
 
-    const preferMime = file.type === 'image/png' ? 'image/webp' : 'image/webp';
     const blob = await new Promise<Blob | null>((resolve) => {
-      canvas.toBlob(resolve, preferMime, 0.84);
+      canvas.toBlob(resolve, 'image/webp', 0.84);
     });
 
-    if (!blob || blob.size >= file.size) {
+    if (!blob || blob.type !== 'image/webp') {
+      return file;
+    }
+    if (file.type === 'image/webp' && blob.size >= file.size) {
       return file;
     }
 

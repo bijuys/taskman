@@ -10,29 +10,37 @@ import {
   Plus,
   RefreshCw,
   Settings,
+  Shield,
   WifiOff,
 } from 'lucide-react';
 import type { SyncStatus } from '../offline/sync';
+import type { UserAccount } from '../types';
+import { UserAvatar } from './UserAvatar';
 
-export type ActiveTab = 'tasks' | 'calendar' | 'analytics' | 'categories' | 'settings';
+export type ActiveTab = 'tasks' | 'calendar' | 'analytics' | 'categories' | 'settings' | 'admin';
 
 interface NavShellProps {
   activeTab: ActiveTab;
   onChangeTab: (tab: ActiveTab) => void;
   onQuickAddTask: () => void;
   onLogout: () => void;
-  userEmail: string;
+  user: UserAccount;
   syncStatus: SyncStatus;
   onSyncNow: () => void;
   onOpenSyncSettings: () => void;
 }
 
-const NAV_ITEMS: Array<{ id: ActiveTab; label: string; shortLabel: string; icon: typeof CheckSquare }> = [
+const BASE_NAV_ITEMS: Array<{
+  id: ActiveTab;
+  label: string;
+  shortLabel: string;
+  icon: typeof CheckSquare;
+}> = [
   { id: 'tasks', label: 'Daily Tasks', shortLabel: 'Tasks', icon: CheckSquare },
   { id: 'calendar', label: 'Calendar', shortLabel: 'Calendar', icon: CalendarDays },
   { id: 'analytics', label: 'Performance', shortLabel: 'Reports', icon: BarChart3 },
   { id: 'categories', label: 'Categories & Projects', shortLabel: 'Organize', icon: FolderKanban },
-  { id: 'settings', label: 'Security & App', shortLabel: 'Settings', icon: Settings },
+  { id: 'settings', label: 'Profile & App', shortLabel: 'Profile', icon: Settings },
 ];
 
 function SyncStatusPill({
@@ -122,11 +130,19 @@ export function NavShell({
   onChangeTab,
   onQuickAddTask,
   onLogout,
-  userEmail,
+  user,
   syncStatus,
   onSyncNow,
   onOpenSyncSettings,
 }: NavShellProps) {
+  const navItems =
+    user.role === 'super_admin'
+      ? [
+          ...BASE_NAV_ITEMS,
+          { id: 'admin' as const, label: 'Super Admin', shortLabel: 'Admin', icon: Shield },
+        ]
+      : BASE_NAV_ITEMS;
+
   return (
     <>
       <header className="mobile-topbar">
@@ -158,7 +174,9 @@ export function NavShell({
           </div>
           <div>
             <p className="sidebar-brand-title">MyTasks</p>
-            <p className="sidebar-brand-sub">Private Workspace</p>
+            <p className="sidebar-brand-sub">
+              {user.role === 'super_admin' ? 'Super Admin Workspace' : 'Private Workspace'}
+            </p>
           </div>
         </div>
 
@@ -169,7 +187,7 @@ export function NavShell({
 
         <nav aria-label="Primary">
           <ul className="sidebar-nav-list">
-            {NAV_ITEMS.map((item) => {
+            {navItems.map((item) => {
               const Icon = item.icon;
               const isCurrent = activeTab === item.id;
               return (
@@ -195,8 +213,23 @@ export function NavShell({
             onSyncNow={onSyncNow}
             onOpenSyncSettings={onOpenSyncSettings}
           />
-          <div className="sidebar-user-email" title={userEmail}>
-            {userEmail}
+          <div className="sidebar-user-row">
+            <UserAvatar
+              avatarUrl={user.avatarUrl}
+              displayName={user.displayName}
+              email={user.email}
+              size={34}
+            />
+            <div style={{ minInlineSize: 0 }}>
+              {user.displayName ? (
+                <div className="sidebar-user-name" title={user.displayName}>
+                  {user.displayName}
+                </div>
+              ) : null}
+              <div className="sidebar-user-email" title={user.email}>
+                {user.email}
+              </div>
+            </div>
           </div>
           <button type="button" className="btn btn-secondary btn-sm" onClick={onLogout}>
             <LogOut size={16} aria-hidden="true" />
@@ -206,8 +239,11 @@ export function NavShell({
       </aside>
 
       <nav className="mobile-bottom-nav" aria-label="Mobile Navigation">
-        <ul className="mobile-nav-list">
-          {NAV_ITEMS.map((item) => {
+        <ul
+          className="mobile-nav-list"
+          style={{ '--nav-count': navItems.length } as React.CSSProperties}
+        >
+          {navItems.map((item) => {
             const Icon = item.icon;
             const isCurrent = activeTab === item.id;
             return (

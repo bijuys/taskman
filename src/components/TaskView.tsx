@@ -1,7 +1,8 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type ChangeEvent } from 'react';
 import {
   AlertTriangle,
   CalendarClock,
+  Camera,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -20,6 +21,7 @@ import { api, ApiError } from '../api';
 import { useOfflineImageUrl } from '../hooks/useOfflineImageUrl';
 import type { Category, DayTasksResponse, Priority, Project, Task } from '../types';
 import { attachLightDismissFallback, closeDialogAnimated } from '../utils/dialog';
+import { prepareImageForUpload } from '../utils/image';
 import {
   formatDeadlineInfo,
   formatReadableDate,
@@ -55,6 +57,7 @@ interface TaskRowProps {
   todayStr: string;
   onToggleComplete: (task: Task) => void;
   onSaveCompletionNote: (task: Task, note: string) => Promise<void>;
+  onSaveCompletionImage: (task: Task, imageId: string | null) => Promise<void>;
   onEdit: (task: Task) => void;
   onReschedule: (task: Task) => void;
   onRequestDelete: (task: Task) => void;
@@ -66,6 +69,7 @@ function TaskRow({
   todayStr,
   onToggleComplete,
   onSaveCompletionNote,
+  onSaveCompletionImage,
   onEdit,
   onReschedule,
   onRequestDelete,
@@ -73,21 +77,26 @@ function TaskRow({
 }: TaskRowProps) {
   const isCompleted = task.status === 'completed';
   const isRolled = task.status === 'rolled_over';
-  const [noteOpen, setNoteOpen] = useState(isCompleted || task.completionNote.length > 0);
+  const [noteOpen, setNoteOpen] = useState(
+    isCompleted || task.completionNote.length > 0 || Boolean(task.completionImageUrl),
+  );
   const [noteDraft, setNoteDraft] = useState(task.completionNote);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [uploadingCompImg, setUploadingCompImg] = useState(false);
   const checkboxId = useId();
   const noteId = useId();
+  const compFileRef = useRef<HTMLInputElement>(null);
   const resolvedImageUrl = useOfflineImageUrl(task.imageUrl);
+  const resolvedCompletionImageUrl = useOfflineImageUrl(task.completionImageUrl);
 
   useEffect(() => {
     setNoteDraft(task.completionNote);
-    if (task.status === 'completed') {
+    if (task.status === 'completed' || task.completionImageUrl) {
       setNoteOpen(true);
     } else if (!task.completionNote.trim()) {
       setNoteOpen(false);
     }
-  }, [task.id, task.status, task.completionNote]);
+  }, [task.id, task.status, task.completionNote, task.completionImageUrl]);
 
   const deadlineInfo = formatDeadlineInfo(task.deadline, task.status);
   const carriedOrigin =
@@ -101,6 +110,20 @@ function TaskRow({
     await onSaveCompletionNote(task, noteDraft);
     setSaveState('saved');
     setTimeout(() => setSaveState('idle'), 1800);
+  };
+
+  const handleCompletionImageSelect = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingCompImg(true);
+    try {
+      const prepared = await prepareImageForUpload(file);
+      const uploaded = await api.uploadImage(prepared);
+      await onSaveCompletionImage(task, uploaded.imageId);
+    } finally {
+      setUploadingCompImg(false);
+      if (compFileRef.current) compFileRef.current.value = '';
+    }
   };
 
   return (
@@ -309,6 +332,71 @@ function TaskRow({
                 </button>
               ) : null}
             </div>
+
+            <div className="completion-photo-row">
+              <input
+                ref={compFileRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                className="visually-hidden"
+                aria-label={`Upload completion photo for ${task.title}`}
+                onChange={(e) => void handleCompletionImageSelect(e)}
+              />
+              {task.completionImageUrl ? (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', flexWrap: 'wrap' }}>
+                  {resolvedCompletionImageUrl ? (
+                    <button
+                      type="button"
+                      className="task-thumb-btn"
+                      aria-label={`View completion photo for ${task.title}`}
+                      onClick={() =>
+                        onPreviewImage(task.completionImageUrl!, `${task.title} (Completed)`)
+                      }
+                    >
+                      <img
+                        src={resolvedCompletionImageUrl}
+                        alt={`Completion attachment for ${task.title}`}
+                        className="task-thumb-img"
+                        style={{ maxInlineSize: 132, maxBlockSize: 88 }}
+                        loading="lazy"
+                      />
+                    </button>
+                  ) : (
+                    <span className="badge badge-neutral">Completion photo stored on server</span>
+                  )}
+                  <div style={{ display: 'flex', gap: '0.375rem', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={uploadingCompImg}
+                      onClick={() => compFileRef.current?.click()}
+                    >
+                      <Camera size={14} aria-hidden="true" />
+                      <span>{uploadingCompImg ? 'Uploading…' : 'Replace photo'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={uploadingCompImg}
+                      onClick={() => void onSaveCompletionImage(task, null)}
+                    >
+                      <Trash2 size={14} aria-hidden="true" />
+                      <span>Remove</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={uploadingCompImg}
+                  onClick={() => compFileRef.current?.click()}
+                >
+                  <Camera size={14} aria-hidden="true" />
+                  <span>{uploadingCompImg ? 'Uploading photo…' : 'Attach completion photo'}</span>
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -430,6 +518,16 @@ export function TaskView({
       onRefresh();
     } catch (err) {
       onNotify(err instanceof ApiError ? err.message : 'Could not save completion details.');
+    }
+  };
+
+  const handleSaveCompletionImage = async (task: Task, completionImageId: string | null) => {
+    try {
+      await api.updateTask(task.id, { completionImageId });
+      onRefresh();
+      onNotify(completionImageId ? 'Completion photo saved.' : 'Completion photo removed.');
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Could not update completion photo.');
     }
   };
 
@@ -644,6 +742,7 @@ export function TaskView({
                 todayStr={todayStr}
                 onToggleComplete={handleToggleComplete}
                 onSaveCompletionNote={handleSaveCompletionNote}
+                onSaveCompletionImage={handleSaveCompletionImage}
                 onEdit={onEditTask}
                 onReschedule={onRescheduleTask}
                 onRequestDelete={(t) => setDeleteTarget(t)}

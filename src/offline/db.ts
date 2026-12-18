@@ -121,6 +121,7 @@ export type OutboxOp =
         title: string;
         description: string;
         imageId: string | null;
+        completionImageId: string | null;
         scheduledDate: string;
         deadline: string | null;
         priority: Task['priority'];
@@ -138,6 +139,7 @@ export type OutboxOp =
       type: 'completeTask';
       taskId: string;
       completionNote?: string;
+      completionImageId?: string | null;
     }
   | {
       seq?: number;

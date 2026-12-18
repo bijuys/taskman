@@ -2,15 +2,88 @@ export type Priority = 'low' | 'medium' | 'high' | 'urgent';
 export type TaskStatus = 'pending' | 'completed' | 'rolled_over';
 export type AnalyticsPeriod = 'day' | 'week' | 'month' | 'year';
 export type ThemePreference = 'system' | 'light' | 'dark';
+export type UserRole = 'super_admin' | 'user';
 
 export interface UserAccount {
+  id: number;
   email: string;
+  displayName: string;
+  role: UserRole;
+  avatarImageId: string | null;
+  avatarUrl: string | null;
 }
 
 export interface AuthStatus {
   initialized: boolean;
+  hasSuperAdmin: boolean;
+  userCount: number;
   authenticated: boolean;
   user: UserAccount | null;
+}
+
+export interface InviteValidation {
+  valid: boolean;
+  emailLocked?: string | null;
+  note?: string;
+  error?: string;
+}
+
+export interface AdminOverview {
+  totalUsers: number;
+  activeUsers: number;
+  totalTasks: number;
+  totalImages: number;
+  activeInvites: number;
+  dbSizeBytes: number;
+  dbPath: string;
+  imageStorageMode?: 's3' | 'sqlite';
+  s3Bucket?: string | null;
+}
+
+export interface AdminUser {
+  id: number;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  isActive: boolean;
+  avatarImageId: string | null;
+  avatarUrl: string | null;
+  taskCount: number;
+  completedCount: number;
+  activeSessionsCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminInvite {
+  id: string;
+  token: string;
+  email: string | null;
+  note: string;
+  maxUses: number;
+  usesCount: number;
+  createdAt: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  lastUsedByEmail: string | null;
+  lastUsedAt: string | null;
+}
+
+export interface ImportBackupResult {
+  ok: boolean;
+  mode: 'merge' | 'replace';
+  categoriesImported: number;
+  projectsImported: number;
+  tasksImported: number;
+  imagesImported: number;
+}
+
+export interface RestoreDbResult {
+  ok: boolean;
+  restoredUsers: number;
+  restoredTasks: number;
+  preservedCurrentAdmin: boolean;
+  safetyBackupPath: string | null;
 }
 
 export interface Category {
@@ -54,6 +127,8 @@ export interface Task {
   description: string;
   imageId: string | null;
   imageUrl: string | null;
+  completionImageId: string | null;
+  completionImageUrl: string | null;
   scheduledDate: string;
   deadline: string | null;
   priority: Priority;

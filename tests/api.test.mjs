@@ -4,13 +4,14 @@ import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createDatabase } from '../dist/db.js';
+import { createDatabase, createDatabaseBox } from '../dist/db.js';
+import { createS3ImageStorage } from '../dist/imageStorage.js';
 import { createApp } from '../dist/routes.js';
 import { addDays, getServerToday } from '../dist/date.js';
 
-function createTestClient() {
-  const db = createDatabase(':memory:');
-  const app = createApp(db);
+function createTestClient(dbOrBox = createDatabase(':memory:'), appOptions = undefined) {
+  const db = 'db' in dbOrBox ? dbOrBox.db : dbOrBox;
+  const app = createApp(dbOrBox, appOptions);
   let cookie = '';
 
   async function req(path, options = {}) {
@@ -28,6 +29,11 @@ function createTestClient() {
         cookie = val ? firstPair : '';
       }
     }
+    const contentType = res.headers.get('content-type') || '';
+    if (contentType.includes('application/octet-stream') || contentType.startsWith('image/')) {
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      return { status: res.status, headers: res.headers, json: null, raw: '', bytes };
+    }
     const text = await res.text();
     let json = null;
     try {
@@ -41,6 +47,10 @@ function createTestClient() {
   return {
     db,
     req,
+    getCookie: () => cookie,
+    setCookie: (nextCookie) => {
+      cookie = nextCookie;
+    },
     clearCookie: () => {
       cookie = '';
     },
@@ -52,7 +62,13 @@ test('Private area protection, single-user setup, login, and password change', a
 
   const beforeStatus = await client.req('/api/auth/status');
   assert.equal(beforeStatus.status, 200);
-  assert.deepEqual(beforeStatus.json, { initialized: false, authenticated: false, user: null });
+  assert.deepEqual(beforeStatus.json, {
+    initialized: false,
+    hasSuperAdmin: false,
+    userCount: 0,
+    authenticated: false,
+    user: null,
+  });
 
   const unauthTasks = await client.req('/api/tasks');
   assert.equal(unauthTasks.status, 401);
@@ -464,4 +480,419 @@ test('Offline sync snapshot and idempotent client UUID creation', async () => {
   assert.ok(snapshot.json.categories.some((c) => c.id === catId));
   assert.ok(snapshot.json.projects.some((p) => p.id === projId));
   assert.equal(snapshot.json.tasks.filter((t) => t.id === taskId).length, 1);
+});
+
+test('SaaS Super Admin invites, user signup, profile avatar, completion image, user management, and JSON export/import', async () => {
+  const client = createTestClient();
+
+  const adminSetup = await client.req('/api/auth/setup-super-admin', {
+    method: 'POST',
+    body: JSON.stringify({
+      email: 'admin@mytasks.app',
+      password: 'AdminPassword!1',
+      displayName: 'Platform Owner',
+    }),
+  });
+  assert.equal(adminSetup.status, 201);
+  assert.equal(adminSetup.json.user.role, 'super_admin');
+  const adminCookie = client.getCookie();
+
+  // Super Admin creates a targeted invite
+  const inviteRes = await client.req('/api/admin/invites', {
+    method: 'POST',
+    body: JSON.stringify({
+      email: 'member@mytasks.app',
+      note: 'Beta tester',
+      maxUses: 1,
+      expiresInDays: 7,
+    }),
+  });
+  assert.equal(inviteRes.status, 201);
+  const inviteToken = inviteRes.json.invite.token;
+
+  // Validate invite as unauthenticated visitor
+  client.clearCookie();
+  const invCheck = await client.req(`/api/auth/invite/${inviteToken}`);
+  assert.equal(invCheck.status, 200);
+  assert.equal(invCheck.json.valid, true);
+  assert.equal(invCheck.json.emailLocked, 'member@mytasks.app');
+
+  // Wrong email rejected for locked invite
+  const wrongSignup = await client.req('/api/auth/signup', {
+    method: 'POST',
+    body: JSON.stringify({
+      token: inviteToken,
+      email: 'intruder@mytasks.app',
+      password: 'MemberPassword!1',
+    }),
+  });
+  assert.equal(wrongSignup.status, 403);
+
+  // Valid signup succeeds as standard user
+  const signupRes = await client.req('/api/auth/signup', {
+    method: 'POST',
+    body: JSON.stringify({
+      token: inviteToken,
+      email: 'member@mytasks.app',
+      password: 'MemberPassword!1',
+      displayName: 'Jane Member',
+    }),
+  });
+  assert.equal(signupRes.status, 201);
+  assert.equal(signupRes.json.user.role, 'user');
+  const memberId = signupRes.json.user.id;
+  const memberCookie = client.getCookie();
+
+  // Standard user cannot access Super Admin endpoints
+  const forbiddenAdmin = await client.req('/api/admin/users');
+  assert.equal(forbiddenAdmin.status, 403);
+
+  // User uploads profile avatar & updates profile
+  const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]);
+  const avatarForm = new FormData();
+  avatarForm.append('file', new File([pngBytes], 'avatar.png', { type: 'image/png' }));
+  const avatarUp = await client.req('/api/images', { method: 'POST', body: avatarForm });
+  assert.equal(avatarUp.status, 201);
+
+  const profRes = await client.req('/api/auth/profile', {
+    method: 'PATCH',
+    body: JSON.stringify({ displayName: 'Jane Doe', avatarImageId: avatarUp.json.imageId }),
+  });
+  assert.equal(profRes.status, 200);
+  assert.equal(profRes.json.user.avatarImageId, avatarUp.json.imageId);
+
+  // User creates task, completes it with a completion proof photo, then exports & restores JSON
+  const today = getServerToday();
+  const createdTask = await client.req('/api/tasks', {
+    method: 'POST',
+    body: JSON.stringify({ title: 'Finish mobile layout', scheduledDate: today, priority: 'high' }),
+  });
+  assert.equal(createdTask.status, 201);
+  const taskId = createdTask.json.task.id;
+
+  const proofForm = new FormData();
+  proofForm.append('file', new File([pngBytes], 'proof.png', { type: 'image/png' }));
+  const proofUp = await client.req('/api/images', { method: 'POST', body: proofForm });
+  assert.equal(proofUp.status, 201);
+
+  const completed = await client.req(`/api/tasks/${taskId}/complete`, {
+    method: 'POST',
+    body: JSON.stringify({
+      completionNote: 'Verified on phone',
+      completionImageId: proofUp.json.imageId,
+    }),
+  });
+  assert.equal(completed.status, 200);
+  assert.equal(completed.json.task.completionImageId, proofUp.json.imageId);
+  assert.equal(completed.json.task.completionImageUrl, `/api/images/${proofUp.json.imageId}`);
+
+  const exportRes = await client.req('/api/export');
+  assert.equal(exportRes.status, 200);
+  assert.ok(exportRes.json.images.length >= 2);
+
+  const importRes = await client.req('/api/import', {
+    method: 'POST',
+    body: JSON.stringify({ mode: 'replace', data: exportRes.json }),
+  });
+  assert.equal(importRes.status, 200);
+  assert.equal(importRes.json.tasksImported, 1);
+
+  // Super Admin suspends member -> member session invalidated immediately
+  client.setCookie(adminCookie);
+  const usersList = await client.req('/api/admin/users');
+  assert.equal(usersList.status, 200);
+  assert.equal(usersList.json.users.length, 2);
+
+  const suspendRes = await client.req(`/api/admin/users/${memberId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ isActive: false }),
+  });
+  assert.equal(suspendRes.status, 200);
+
+  client.setCookie(memberCookie);
+  const lockedOut = await client.req('/api/tasks');
+  assert.equal(lockedOut.status, 401);
+
+  const blockedLogin = await client.req('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'member@mytasks.app', password: 'MemberPassword!1' }),
+  });
+  assert.equal(blockedLogin.status, 403);
+
+  // Super Admin reactivates and resets member password
+  client.setCookie(adminCookie);
+  await client.req(`/api/admin/users/${memberId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ isActive: true }),
+  });
+  const resetRes = await client.req(`/api/admin/users/${memberId}/reset-password`, {
+    method: 'POST',
+    body: JSON.stringify({ newPassword: 'ResetPassword!99' }),
+  });
+  assert.equal(resetRes.status, 200);
+
+  client.clearCookie();
+  const reLogin = await client.req('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'member@mytasks.app', password: 'ResetPassword!99' }),
+  });
+  assert.equal(reLogin.status, 200);
+});
+
+test('Legacy DB retention as user, new Super Admin creation, and full SQLite backup & restore', async () => {
+  const tmpFile = path.join(os.tmpdir(), `mytasks-saas-backup-${Date.now()}.db`);
+  try {
+    // 1. Seed a pre-SaaS single-user database (with CHECK (id = 1) constraint)
+    const legacyDb = new Database(tmpFile);
+    const nowIso = new Date().toISOString();
+    const { hashPassword } = await import('../dist/auth.js');
+    legacyDb.exec(`
+      CREATE TABLE users (id INTEGER PRIMARY KEY CHECK (id = 1), email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, user_agent TEXT NOT NULL DEFAULT '');
+      CREATE TABLE categories (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL, color TEXT NOT NULL, icon TEXT NOT NULL DEFAULT 'folder', sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+      CREATE TABLE projects (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL, color TEXT NOT NULL DEFAULT '#6366f1', description TEXT NOT NULL DEFAULT '', sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+      CREATE TABLE images (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, mime_type TEXT NOT NULL, filename TEXT NOT NULL, data BLOB NOT NULL, size_bytes INTEGER NOT NULL, created_at TEXT NOT NULL);
+      CREATE TABLE tasks (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', image_id TEXT, scheduled_date TEXT NOT NULL, deadline TEXT, priority TEXT NOT NULL DEFAULT 'medium', category_id TEXT, estimated_minutes INTEGER, auto_rollover INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending', completed_at TEXT, completion_note TEXT NOT NULL DEFAULT '', root_task_id TEXT, origin_date TEXT, carried_from_task_id TEXT, carried_to_task_id TEXT, sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    `);
+    legacyDb
+      .prepare('INSERT INTO users (id, email, password_hash, created_at, updated_at) VALUES (1, ?, ?, ?, ?)')
+      .run('legacy@mytasks.app', hashPassword('LegacyPass!1'), nowIso, nowIso);
+    legacyDb
+      .prepare('INSERT INTO categories (id, user_id, name, color, icon, sort_order, created_at) VALUES (?, 1, ?, ?, ?, 1, ?)')
+      .run('cat-legacy-1', 'Work', '#2563eb', 'briefcase', nowIso);
+    legacyDb
+      .prepare('INSERT INTO tasks (id, user_id, title, scheduled_date, category_id, created_at, updated_at) VALUES (?, 1, ?, ?, ?, ?, ?)')
+      .run('task-legacy-1', 'Retained legacy task', getServerToday(), 'cat-legacy-1', nowIso, nowIso);
+    legacyDb.close();
+
+    // 2. Open via createDatabaseBox -> legacy user retained as role = 'user', no super_admin yet
+    const box = createDatabaseBox(tmpFile);
+    const client = createTestClient(box);
+    const statusBefore = await client.req('/api/auth/status');
+    assert.equal(statusBefore.json.hasSuperAdmin, false);
+    assert.equal(statusBefore.json.userCount, 1);
+
+    // 3. Create new Super Admin
+    const adminRes = await client.req('/api/auth/setup-super-admin', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'super@mytasks.app', password: 'SuperAdmin!1', displayName: 'Super' }),
+    });
+    assert.equal(adminRes.status, 201);
+    assert.equal(adminRes.json.user.role, 'super_admin');
+    const adminCookie = client.getCookie();
+
+    // Verify legacy user retained with role = 'user' and their task intact
+    const adminUsers = await client.req('/api/admin/users');
+    const legacyRow = adminUsers.json.users.find((u) => u.email === 'legacy@mytasks.app');
+    assert.ok(legacyRow);
+    assert.equal(legacyRow.role, 'user');
+    assert.equal(legacyRow.taskCount, 1);
+
+    // 4. Download full SQLite binary backup
+    const backupRes = await client.req('/api/admin/db/backup');
+    assert.equal(backupRes.status, 200);
+    assert.ok(backupRes.bytes && backupRes.bytes.byteLength > 1000);
+
+    // 5. Log out & log back in with a fresh session, mutate DB (delete legacy user), then restore
+    await client.req('/api/auth/logout', { method: 'POST' });
+    const freshAdminLogin = await client.req('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'super@mytasks.app', password: 'SuperAdmin!1' }),
+    });
+    assert.equal(freshAdminLogin.status, 200);
+    const freshAdminCookie = client.getCookie();
+
+    const delUser = await client.req(`/api/admin/users/${legacyRow.id}`, { method: 'DELETE' });
+    assert.equal(delUser.status, 200);
+    const afterDelete = await client.req('/api/admin/users');
+    assert.equal(afterDelete.json.users.length, 1);
+
+    const restoreForm = new FormData();
+    restoreForm.append('file', new File([backupRes.bytes], 'backup.db', { type: 'application/octet-stream' }));
+    const restoreRes = await client.req('/api/admin/db/restore', { method: 'POST', body: restoreForm });
+    assert.equal(restoreRes.status, 200);
+    assert.equal(restoreRes.json.restoredUsers, 2);
+    assert.equal(restoreRes.json.restoredTasks, 1);
+
+    client.setCookie(freshAdminCookie);
+    const afterRestoreUsers = await client.req('/api/admin/users');
+    assert.equal(afterRestoreUsers.status, 200);
+    assert.equal(afterRestoreUsers.json.users.length, 2);
+    const restoredLegacy = afterRestoreUsers.json.users.find((u) => u.email === 'legacy@mytasks.app');
+    assert.ok(restoredLegacy);
+    assert.equal(restoredLegacy.taskCount, 1);
+
+    box.db.close();
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+    fs.rmSync(`${tmpFile}-wal`, { force: true });
+    fs.rmSync(`${tmpFile}-shm`, { force: true });
+    for (const f of fs.readdirSync(path.dirname(tmpFile))) {
+      if (f.startsWith(path.basename(tmpFile) + '.pre-restore-')) {
+        fs.rmSync(path.join(path.dirname(tmpFile), f), { force: true });
+      }
+    }
+  }
+});
+
+test('S3 image storage converts uploads to WebP, retains legacy SQLite reads, exports/imports, and cleans up S3 objects', async () => {
+  const sharp = (await import('sharp')).default;
+  const pngBytes = await sharp({
+    create: { width: 4, height: 4, channels: 4, background: { r: 37, g: 99, b: 235, alpha: 1 } },
+  })
+    .png()
+    .toBuffer();
+
+  const objects = new Map();
+  const s3Ops = [];
+  const mockTransport = {
+    async putObject({ bucket, key, body, contentType }) {
+      assert.equal(bucket, 'indig-taskman');
+      s3Ops.push({ op: 'put', bucket, key, contentType });
+      objects.set(key, { contentType, bytes: new Uint8Array(body) });
+    },
+    async getObject({ bucket, key }) {
+      s3Ops.push({ op: 'get', bucket, key });
+      const found = objects.get(key);
+      return found ? new Uint8Array(found.bytes) : null;
+    },
+    async deleteObject({ bucket, key }) {
+      s3Ops.push({ op: 'delete', bucket, key });
+      objects.delete(key);
+    },
+  };
+
+  const imageStorage = createS3ImageStorage({
+    bucket: 'indig-taskman',
+    prefix: 'mytasks',
+    transport: mockTransport,
+  });
+
+  const db = createDatabase(':memory:');
+  const client = createTestClient(db, { imageStorage });
+
+  // 1. Setup super admin & verify overview reports S3 storage mode
+  const adminSetup = await client.req('/api/auth/setup-super-admin', {
+    method: 'POST',
+    body: JSON.stringify({ email: 's3admin@mytasks.app', password: 'AdminPassword!1', displayName: 'Admin' }),
+  });
+  assert.equal(adminSetup.status, 201);
+  const adminCookie = client.getCookie();
+  const adminId = adminSetup.json.user.id;
+
+  const overview = await client.req('/api/admin/overview');
+  assert.equal(overview.status, 200);
+  assert.equal(overview.json.imageStorageMode, 's3');
+  assert.equal(overview.json.s3Bucket, 'indig-taskman');
+
+  // 2. Legacy SQLite image row should still be readable transparently
+  db.prepare(
+    `INSERT INTO images (id, user_id, mime_type, filename, data, size_bytes, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run('legacy-sqlite-img', adminId, 'image/png', 'legacy.png', pngBytes, pngBytes.byteLength, new Date().toISOString());
+
+  const legacyFetch = await client.req('/api/images/legacy-sqlite-img');
+  assert.equal(legacyFetch.status, 200);
+  assert.equal(legacyFetch.headers.get('content-type'), 'image/png');
+  assert.deepEqual(Buffer.from(legacyFetch.bytes), pngBytes);
+
+  // 3. Upload PNG -> stored in S3 as WebP
+  const form = new FormData();
+  form.append('file', new File([pngBytes], 'photo.png', { type: 'image/png' }));
+  const upload = await client.req('/api/images', { method: 'POST', body: form });
+  assert.equal(upload.status, 201);
+  assert.equal(upload.json.mimeType, 'image/webp');
+  const imageId = upload.json.imageId;
+
+  const dbRow = db
+    .prepare('SELECT mime_type, filename, data, size_bytes, storage_backend, s3_key FROM images WHERE id = ?')
+    .get(imageId);
+  assert.equal(dbRow.storage_backend, 's3');
+  assert.equal(dbRow.mime_type, 'image/webp');
+  assert.ok(dbRow.filename.endsWith('.webp'));
+  assert.equal(dbRow.data.byteLength, 0);
+  assert.equal(dbRow.s3_key, `mytasks/users/${adminId}/${imageId}.webp`);
+  assert.ok(objects.has(dbRow.s3_key));
+
+  const storedObj = objects.get(dbRow.s3_key);
+  assert.equal(storedObj.contentType, 'image/webp');
+  assert.equal(Buffer.from(storedObj.bytes.slice(0, 4)).toString('ascii'), 'RIFF');
+  assert.equal(Buffer.from(storedObj.bytes.slice(8, 12)).toString('ascii'), 'WEBP');
+
+  // 4. Fetch stored WebP image back through /api/images/:id
+  const fetched = await client.req(`/api/images/${imageId}`);
+  assert.equal(fetched.status, 200);
+  assert.equal(fetched.headers.get('content-type'), 'image/webp');
+  assert.deepEqual(fetched.bytes, storedObj.bytes);
+
+  // 5. Attach to task, export JSON backup (reads S3 bytes), delete task -> S3 object deleted
+  const taskRes = await client.req('/api/tasks', {
+    method: 'POST',
+    body: JSON.stringify({ title: 'S3 Task', imageId }),
+  });
+  assert.equal(taskRes.status, 201);
+  const taskId = taskRes.json.task.id;
+
+  const exported = await client.req('/api/export');
+  assert.equal(exported.status, 200);
+  const exportedImg = exported.json.images.find((i) => i.id === imageId);
+  assert.ok(exportedImg);
+  assert.equal(exportedImg.mimeType, 'image/webp');
+  assert.equal(Buffer.from(exportedImg.dataBase64, 'base64').toString('ascii', 0, 4), 'RIFF');
+
+  const delTask = await client.req(`/api/tasks/${taskId}`, { method: 'DELETE' });
+  assert.equal(delTask.status, 200);
+  assert.equal(objects.has(dbRow.s3_key), false);
+
+  // 6. Re-import exported JSON backup -> re-uploads WebP to S3
+  const importRes = await client.req('/api/import', {
+    method: 'POST',
+    body: JSON.stringify({ mode: 'replace', data: exported.json }),
+  });
+  assert.equal(importRes.status, 200);
+  assert.ok(objects.has(dbRow.s3_key));
+
+  // 7. Invite member, upload member avatar to S3, delete member -> S3 avatar deleted
+  const inviteRes = await client.req('/api/admin/invites', {
+    method: 'POST',
+    body: JSON.stringify({ label: 'S3 Member' }),
+  });
+  assert.equal(inviteRes.status, 201);
+  client.clearCookie();
+
+  const registerRes = await client.req('/api/auth/signup', {
+    method: 'POST',
+    body: JSON.stringify({
+      email: 's3member@mytasks.app',
+      password: 'MemberPassword!1',
+      displayName: 'Member',
+      token: inviteRes.json.invite.token,
+    }),
+  });
+  assert.equal(registerRes.status, 201);
+  const memberId = registerRes.json.user.id;
+
+  const avatarForm = new FormData();
+  avatarForm.append('file', new File([pngBytes], 'avatar.png', { type: 'image/png' }));
+  const avatarUpload = await client.req('/api/images', { method: 'POST', body: avatarForm });
+  assert.equal(avatarUpload.status, 201);
+  const avatarId = avatarUpload.json.imageId;
+
+  const profileRes = await client.req('/api/auth/profile', {
+    method: 'PATCH',
+    body: JSON.stringify({ avatarImageId: avatarId }),
+  });
+  assert.equal(profileRes.status, 200);
+
+  const memberAvatarRow = db.prepare('SELECT s3_key FROM images WHERE id = ?').get(avatarId);
+  assert.ok(objects.has(memberAvatarRow.s3_key));
+
+  client.setCookie(adminCookie);
+  const adminAvatarFetch = await client.req(`/api/images/${avatarId}`);
+  assert.equal(adminAvatarFetch.status, 200);
+  assert.equal(adminAvatarFetch.headers.get('content-type'), 'image/webp');
+
+  const delMember = await client.req(`/api/admin/users/${memberId}`, { method: 'DELETE' });
+  assert.equal(delMember.status, 200);
+  assert.equal(objects.has(memberAvatarRow.s3_key), false);
 });

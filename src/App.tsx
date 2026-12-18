@@ -29,6 +29,7 @@ import { CalendarView } from './components/CalendarView';
 import { AnalyticsView } from './components/AnalyticsView';
 import { CategoriesView } from './components/CategoriesView';
 import { SettingsView } from './components/SettingsView';
+import { AdminView } from './components/AdminView';
 import { TaskModal } from './components/TaskModal';
 import { RescheduleModal } from './components/RescheduleModal';
 import { ImageLightbox } from './components/ImageLightbox';
@@ -39,10 +40,11 @@ const TAB_TITLES: Record<ActiveTab, string> = {
   calendar: 'Calendar | MyTasks',
   analytics: 'Performance Reports | MyTasks',
   categories: 'Categories & Projects | MyTasks',
-  settings: 'Security & Settings | MyTasks',
+  settings: 'Profile & Settings | MyTasks',
+  admin: 'Super Admin | MyTasks',
 };
 
-const VALID_TABS = new Set<ActiveTab>(['tasks', 'calendar', 'analytics', 'categories', 'settings']);
+const VALID_TABS = new Set<ActiveTab>(['tasks', 'calendar', 'analytics', 'categories', 'settings', 'admin']);
 
 function readInitialThemePreference(): ThemePreference {
   try {
@@ -153,6 +155,8 @@ export function App() {
     void clearAllOfflineData().then(() => refreshSyncMetadata());
     setAuth((prev) => ({
       initialized: prev?.initialized ?? true,
+      hasSuperAdmin: prev?.hasSuperAdmin ?? true,
+      userCount: prev?.userCount ?? 1,
       authenticated: false,
       user: null,
     }));
@@ -182,7 +186,13 @@ export function App() {
         setAuth(status);
       })
       .catch(() => {
-        setAuth({ initialized: true, authenticated: false, user: null });
+        setAuth({
+          initialized: true,
+          hasSuperAdmin: true,
+          userCount: 1,
+          authenticated: false,
+          user: null,
+        });
       });
   }, []);
 
@@ -317,7 +327,13 @@ export function App() {
     setSelectedDate(today);
     setActiveMonth(today.slice(0, 7));
     setActiveTab('tasks');
-    setAuth({ initialized: true, authenticated: true, user });
+    setAuth({
+      initialized: true,
+      hasSuperAdmin: true,
+      userCount: 1,
+      authenticated: true,
+      user,
+    });
     void pullServerSnapshot().then(() => triggerGlobalRefresh());
   };
 
@@ -357,7 +373,13 @@ export function App() {
   }
 
   if (!auth.authenticated || !auth.user) {
-    return <AuthScreen initialized={auth.initialized} onAuthenticated={handleAuthenticated} />;
+    return (
+      <AuthScreen
+        hasSuperAdmin={auth.hasSuperAdmin}
+        userCount={auth.userCount}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
   }
 
   const openNewTaskModal = (date: string) => {
@@ -383,7 +405,7 @@ export function App() {
         onChangeTab={setActiveTab}
         onQuickAddTask={() => openNewTaskModal(selectedDate)}
         onLogout={requestLogout}
-        userEmail={auth.user.email}
+        user={auth.user}
         syncStatus={syncStatus}
         onSyncNow={() => void handleManualSync()}
         onOpenSyncSettings={() => setActiveTab('settings')}
@@ -444,12 +466,22 @@ export function App() {
               systemScheme={systemScheme}
               syncStatus={syncStatus}
               onSyncNow={() => void handleManualSync()}
+              onRefreshData={triggerGlobalRefresh}
               onChangeTheme={handleChangeTheme}
               onUserUpdated={(updatedUser) =>
                 setAuth((prev) => (prev ? { ...prev, user: updatedUser } : prev))
               }
               onLogout={requestLogout}
               onLoggedOutAll={lockWorkspace}
+              onNotify={(msg) => notify(msg)}
+            />
+          ) : null}
+
+          {activeTab === 'admin' && auth.user.role === 'super_admin' ? (
+            <AdminView
+              currentUserId={auth.user.id}
+              syncStatus={syncStatus}
+              onRefreshWorkspace={triggerGlobalRefresh}
               onNotify={(msg) => notify(msg)}
             />
           ) : null}

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync, DbUser } from './db.js';
+import type { DatabaseSync, DbUser, UserRole } from './db.js';
 
 const SESSION_TTL_DAYS = 30;
 export const SESSION_COOKIE_NAME = 'mytasks_session';
@@ -40,9 +40,39 @@ export function hashSessionToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-export function getOwnerUser(db: DatabaseSync): DbUser | null {
-  const row = db.prepare('SELECT * FROM users WHERE id = 1').get() as DbUser | undefined;
+export function getUserById(db: DatabaseSync, userId: number): DbUser | null {
+  const row = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as DbUser | undefined;
   return row ?? null;
+}
+
+export function getUserByEmail(db: DatabaseSync, email: string): DbUser | null {
+  const row = db
+    .prepare('SELECT * FROM users WHERE lower(email) = lower(?)')
+    .get(normalizeEmail(email)) as DbUser | undefined;
+  return row ?? null;
+}
+
+export function hasSuperAdmin(db: DatabaseSync): boolean {
+  const row = db
+    .prepare("SELECT 1 AS found FROM users WHERE role = 'super_admin' LIMIT 1")
+    .get() as { found: number } | undefined;
+  return Boolean(row?.found);
+}
+
+export function getUserCount(db: DatabaseSync): number {
+  const row = db.prepare('SELECT COUNT(*) AS cnt FROM users').get() as { cnt: number };
+  return row.cnt;
+}
+
+export function serializeUserAccount(user: DbUser) {
+  return {
+    id: user.id,
+    email: user.email,
+    displayName: user.display_name,
+    role: user.role,
+    avatarImageId: user.avatar_image_id,
+    avatarUrl: user.avatar_image_id ? `/api/images/${user.avatar_image_id}` : null,
+  };
 }
 
 export function createSession(
@@ -67,7 +97,14 @@ export function createSession(
 export function getSessionContext(
   db: DatabaseSync,
   rawToken: string | undefined,
-): { userId: number; email: string; sessionId: string } | null {
+): {
+  userId: number;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  avatarImageId: string | null;
+  sessionId: string;
+} | null {
   if (!rawToken) return null;
   const sessionId = hashSessionToken(rawToken);
   const nowIso = new Date().toISOString();
@@ -76,17 +113,35 @@ export function getSessionContext(
 
   const row = db
     .prepare(
-      `SELECT s.id AS session_id, u.id AS user_id, u.email AS email
+      `SELECT
+         s.id AS session_id,
+         u.id AS user_id,
+         u.email AS email,
+         u.display_name AS display_name,
+         u.role AS role,
+         u.avatar_image_id AS avatar_image_id
        FROM sessions s
        JOIN users u ON u.id = s.user_id
-       WHERE s.id = ? AND s.expires_at > ?`,
+       WHERE s.id = ? AND s.expires_at > ? AND u.is_active = 1`,
     )
-    .get(sessionId, nowIso) as { session_id: string; user_id: number; email: string } | undefined;
+    .get(sessionId, nowIso) as
+    | {
+        session_id: string;
+        user_id: number;
+        email: string;
+        display_name: string;
+        role: UserRole;
+        avatar_image_id: string | null;
+      }
+    | undefined;
 
   if (!row) return null;
   return {
     userId: row.user_id,
     email: row.email,
+    displayName: row.display_name ?? '',
+    role: row.role,
+    avatarImageId: row.avatar_image_id ?? null,
     sessionId: row.session_id,
   };
 }

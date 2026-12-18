@@ -288,7 +288,7 @@
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(var(--nav-count, 5), minmax(0, 1fr));
   gap: 0.25rem;
 }
 
@@ -408,13 +408,46 @@
   gap: 0.625rem;
 }
 
+.sidebar-user-row {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  padding-inline: 0.25rem;
+}
+
+.sidebar-user-name {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .sidebar-user-email {
   font-size: 0.75rem;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  padding-inline: 0.5rem;
+}
+
+.user-avatar-img {
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface-alt);
+}
+
+.user-avatar-fallback {
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  background: linear-gradient(135deg, #2563eb, #4f46e5);
+  color: #ffffff;
 }
 
 /* ========== Offline & Sync Status Pill ========== */
@@ -864,6 +897,14 @@
   gap: 0.5rem;
 }
 
+.completion-photo-row {
+  padding-block-start: 0.5rem;
+  border-block-start: 1px dashed var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
 .save-status {
   font-size: 0.75rem;
   color: var(--text-muted);
@@ -1250,6 +1291,87 @@
 
 .data-table-wrap {
   overflow-x: auto;
+}
+
+.table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(560px, 75dvh);
+  container: admin-table / inline-size;
+}
+
+.responsive-admin-table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.responsive-admin-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background-color: var(--bg-surface);
+}
+
+.responsive-admin-table th,
+.responsive-admin-table td {
+  vertical-align: middle;
+}
+
+.admin-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.invite-box {
+  padding: 0.75rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+@container admin-table (inline-size < 600px) {
+  .responsive-admin-table,
+  .responsive-admin-table thead,
+  .responsive-admin-table tbody,
+  .responsive-admin-table tr,
+  .responsive-admin-table th,
+  .responsive-admin-table td {
+    display: block;
+  }
+
+  .responsive-admin-table thead {
+    display: none;
+  }
+
+  .responsive-admin-table tr {
+    margin-block-end: 0.875rem;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background-color: var(--bg-surface-alt);
+    padding: 0.25rem 0;
+  }
+
+  .responsive-admin-table tbody th,
+  .responsive-admin-table tbody td {
+    border-block-end: 1px solid var(--border-subtle);
+    padding: 0.55rem 0.75rem;
+  }
+
+  .responsive-admin-table tbody td:last-child {
+    border-block-end: 0;
+  }
+
+  .responsive-admin-table tbody td[data-label]::before {
+    content: attr(data-label) ": ";
+    font-weight: 600;
+    color: var(--text-muted);
+    margin-inline-end: 0.35rem;
+  }
 }
 
 .data-table {

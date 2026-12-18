@@ -15,6 +15,7 @@
     "reset-password": "node scripts/reset-password.mjs"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1193.0",
     "@hono/node-server": "^1.13.8",
     "@oddbird/popover-polyfill": "^0.6.1",
     "better-sqlite3": "^13.2.0",
@@ -22,6 +23,7 @@
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "sharp": "^0.35.6",
     "temporal-polyfill": "^0.2.5"
   },
   "devDependencies": {

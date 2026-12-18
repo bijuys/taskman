@@ -1,13 +1,20 @@
 import type {
+  AdminInvite,
+  AdminOverview,
+  AdminUser,
   AnalyticsPeriod,
   AnalyticsReport,
   AuthStatus,
   CalendarMonthResponse,
   Category,
   DayTasksResponse,
+  ImportBackupResult,
+  InviteValidation,
   Priority,
   Project,
+  RestoreDbResult,
   Task,
+  UserAccount,
 } from './types';
 import { todayPlainDateString } from './utils/dates';
 import {
@@ -112,65 +119,116 @@ function isOnlineAndSynced(pending: boolean): boolean {
   return (typeof navigator === 'undefined' || navigator.onLine) && !pending;
 }
 
+async function persistAuthenticatedUser(status: AuthStatus): Promise<void> {
+  if (!status.authenticated || !status.user) {
+    await clearAllOfflineData();
+    return;
+  }
+  const previous = await getMeta<CachedAuthRecord>('auth');
+  if (previous?.user && previous.user.id !== status.user.id) {
+    await clearAllOfflineData();
+  }
+  await setMeta<CachedAuthRecord>('auth', {
+    ...status,
+    cachedAt: new Date().toISOString(),
+  });
+}
+
+function requireOnline(actionDescription: string) {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new ApiError(`Connect to the internet to ${actionDescription}.`, 0);
+  }
+}
+
 export const api = {
   getAuthStatus: async (): Promise<AuthStatus> => {
     try {
       const status = await request<AuthStatus>('/api/auth/status');
-      if (status.authenticated && status.user) {
-        await setMeta<CachedAuthRecord>('auth', {
-          ...status,
-          cachedAt: new Date().toISOString(),
-        });
-      } else {
-        await clearAllOfflineData();
-      }
+      await persistAuthenticatedUser(status);
       return status;
     } catch (err) {
       if (isNetworkError(err)) {
         const cached = await getMeta<CachedAuthRecord>('auth');
         if (cached?.authenticated && cached.user) {
-          return {
-            initialized: cached.initialized,
-            authenticated: true,
-            user: cached.user,
-          };
+          return cached;
         }
       }
       throw err;
     }
   },
 
-  setupAccount: async (email: string, password: string) => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      throw new ApiError('Connect to the server to complete initial setup.', 0);
-    }
-    const res = await request<{ user: { email: string } }>('/api/auth/setup', {
+  setupSuperAdmin: async (email: string, password: string, displayName = '') => {
+    requireOnline('create the Super Admin account');
+    const res = await request<{ user: UserAccount }>('/api/auth/setup-super-admin', {
       method: 'POST',
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({ email, password, displayName }),
     });
-    await setMeta<CachedAuthRecord>('auth', {
+    await persistAuthenticatedUser({
       initialized: true,
+      hasSuperAdmin: true,
+      userCount: 1,
       authenticated: true,
       user: res.user,
-      cachedAt: new Date().toISOString(),
+    });
+    return res;
+  },
+
+  validateInvite: async (token: string): Promise<InviteValidation> => {
+    requireOnline('verify this invitation');
+    return request<InviteValidation>(`/api/auth/invite/${encodeURIComponent(token)}`);
+  },
+
+  signupWithInvite: async (payload: {
+    token: string;
+    email: string;
+    password: string;
+    displayName?: string;
+  }) => {
+    requireOnline('complete your account signup');
+    const res = await request<{ user: UserAccount }>('/api/auth/signup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    await persistAuthenticatedUser({
+      initialized: true,
+      hasSuperAdmin: true,
+      userCount: 1,
+      authenticated: true,
+      user: res.user,
     });
     return res;
   },
 
   login: async (email: string, password: string) => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      throw new ApiError('You are offline. Connect to the server to sign in.', 0);
-    }
-    const res = await request<{ user: { email: string } }>('/api/auth/login', {
+    requireOnline('sign in');
+    const res = await request<{ user: UserAccount }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
     });
-    await setMeta<CachedAuthRecord>('auth', {
+    await persistAuthenticatedUser({
       initialized: true,
+      hasSuperAdmin: true,
+      userCount: 1,
       authenticated: true,
       user: res.user,
-      cachedAt: new Date().toISOString(),
     });
+    return res;
+  },
+
+  updateProfile: async (payload: { displayName?: string; avatarImageId?: string | null }) => {
+    requireOnline('update your profile');
+    const res = await request<{ user: UserAccount }>('/api/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+    const currentAuth = await getMeta<CachedAuthRecord>('auth');
+    if (currentAuth) {
+      await setMeta<CachedAuthRecord>('auth', {
+        ...currentAuth,
+        user: res.user,
+        cachedAt: new Date().toISOString(),
+      });
+    }
     return res;
   },
 
@@ -187,9 +245,7 @@ export const api = {
   },
 
   logoutAll: async () => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      throw new ApiError('Connect to the internet to lock all devices.', 0);
-    }
+    requireOnline('lock all devices');
     const res = await request<{ ok: boolean }>('/api/auth/logout-all', { method: 'POST' });
     await clearAllOfflineData();
     await refreshSyncMetadata();
@@ -197,29 +253,117 @@ export const api = {
   },
 
   changePassword: (currentPassword: string, newPassword: string) => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      return Promise.reject(
-        new ApiError('Connect to the internet to update your password.', 0),
-      );
-    }
+    requireOnline('update your password');
     return request<{ ok: boolean }>('/api/auth/password', {
       method: 'PUT',
       body: JSON.stringify({ currentPassword, newPassword }),
     });
   },
 
-  changeEmail: (currentPassword: string, newEmail: string) => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      return Promise.reject(
-        new ApiError('Connect to the internet to update your email address.', 0),
-      );
-    }
-    return request<{ user: { email: string } }>('/api/auth/email', {
+  changeEmail: async (currentPassword: string, newEmail: string) => {
+    requireOnline('update your email address');
+    const res = await request<{ user: UserAccount }>('/api/auth/email', {
       method: 'PUT',
       body: JSON.stringify({ currentPassword, newEmail }),
     });
+    const currentAuth = await getMeta<CachedAuthRecord>('auth');
+    if (currentAuth) {
+      await setMeta<CachedAuthRecord>('auth', {
+        ...currentAuth,
+        user: res.user,
+        cachedAt: new Date().toISOString(),
+      });
+    }
+    return res;
   },
 
+  // --- Super Admin Endpoints ---
+  getAdminOverview: () => {
+    requireOnline('load admin overview');
+    return request<AdminOverview>('/api/admin/overview');
+  },
+  getAdminUsers: () => {
+    requireOnline('load user accounts');
+    return request<{ users: AdminUser[] }>('/api/admin/users');
+  },
+  updateAdminUser: (
+    id: number,
+    payload: { displayName?: string; email?: string; isActive?: boolean },
+  ) => {
+    requireOnline('update user account');
+    return request<{ user: AdminUser }>(`/api/admin/users/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+  resetAdminUserPassword: (id: number, newPassword: string) => {
+    requireOnline('reset user password');
+    return request<{ ok: boolean }>(`/api/admin/users/${id}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ newPassword }),
+    });
+  },
+  revokeAdminUserSessions: (id: number) => {
+    requireOnline('revoke user sessions');
+    return request<{ ok: boolean }>(`/api/admin/users/${id}/revoke-sessions`, {
+      method: 'POST',
+    });
+  },
+  deleteAdminUser: (id: number) => {
+    requireOnline('delete user account');
+    return request<{ ok: boolean }>(`/api/admin/users/${id}`, {
+      method: 'DELETE',
+    });
+  },
+  getAdminInvites: () => {
+    requireOnline('load invitations');
+    return request<{ invites: AdminInvite[] }>('/api/admin/invites');
+  },
+  createAdminInvite: (payload: {
+    email?: string;
+    note?: string;
+    maxUses?: number;
+    expiresInDays?: number;
+  }) => {
+    requireOnline('create an invitation');
+    return request<{ invite: AdminInvite }>('/api/admin/invites', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  revokeAdminInvite: (id: string) => {
+    requireOnline('revoke invitation');
+    return request<{ ok: boolean }>(`/api/admin/invites/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+  downloadSqliteBackup: async () => {
+    requireOnline('download a database backup');
+    const res = await fetch('/api/admin/db/backup', { credentials: 'include' });
+    if (res.status === 401) {
+      unauthorizedHandler?.();
+      throw new ApiError('Authentication required.', 401);
+    }
+    if (!res.ok) {
+      throw new ApiError('Failed to download SQLite backup.', res.status);
+    }
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="([^"]+)"/);
+    const filename = match ? match[1] : `mytasks-db-${new Date().toISOString().slice(0, 10)}.db`;
+    const blob = await res.blob();
+    return { blob, filename };
+  },
+  restoreSqliteBackup: (file: File) => {
+    requireOnline('restore a SQLite database');
+    const formData = new FormData();
+    formData.append('file', file);
+    return request<RestoreDbResult>('/api/admin/db/restore', {
+      method: 'POST',
+      body: formData,
+    });
+  },
+
+  // --- Categories ---
   getCategories: async (): Promise<{ categories: Category[] }> => {
     const pending = await hasPendingOutbox();
     if (isOnlineAndSynced(pending)) {
@@ -396,6 +540,7 @@ export const api = {
     return { ok: true };
   },
 
+  // --- Projects ---
   getProjects: async (): Promise<{ projects: Project[] }> => {
     const pending = await hasPendingOutbox();
     if (isOnlineAndSynced(pending)) {
@@ -585,6 +730,7 @@ export const api = {
     return { ok: true };
   },
 
+  // --- Images ---
   uploadImage: async (file: File) => {
     const imageId = crypto.randomUUID();
     const nowIso = new Date().toISOString();
@@ -638,6 +784,7 @@ export const api = {
     };
   },
 
+  // --- Tasks ---
   getTasksForDate: async (date: string): Promise<DayTasksResponse> => {
     const pending = await hasPendingOutbox();
     if (isOnlineAndSynced(pending)) {
@@ -697,6 +844,8 @@ export const api = {
       description: payload.description.trim(),
       imageId: payload.imageId,
       imageUrl: payload.imageId ? `/api/images/${payload.imageId}` : null,
+      completionImageId: null,
+      completionImageUrl: null,
       scheduledDate: payload.scheduledDate,
       deadline: payload.deadline,
       priority: payload.priority,
@@ -733,6 +882,7 @@ export const api = {
       title: string;
       description: string;
       imageId: string | null;
+      completionImageId: string | null;
       scheduledDate: string;
       deadline: string | null;
       priority: Priority;
@@ -774,6 +924,10 @@ export const api = {
         : existing.categoryId;
     const cat = nextCategoryId ? cats.find((c) => c.id === nextCategoryId) ?? null : null;
     const nextImageId = payload.imageId !== undefined ? payload.imageId : existing.imageId;
+    const nextCompletionImageId =
+      payload.completionImageId !== undefined
+        ? payload.completionImageId
+        : existing.completionImageId;
 
     const updated: Task = {
       ...existing,
@@ -782,6 +936,10 @@ export const api = {
         payload.description !== undefined ? payload.description.trim() : existing.description,
       imageId: nextImageId,
       imageUrl: nextImageId ? `/api/images/${nextImageId}` : null,
+      completionImageId: nextCompletionImageId,
+      completionImageUrl: nextCompletionImageId
+        ? `/api/images/${nextCompletionImageId}`
+        : null,
       scheduledDate: payload.scheduledDate ?? existing.scheduledDate,
       deadline: payload.deadline !== undefined ? payload.deadline : existing.deadline,
       priority: payload.priority ?? existing.priority,
@@ -808,7 +966,7 @@ export const api = {
     return { task: updated };
   },
 
-  completeTask: async (id: string, completionNote?: string) => {
+  completeTask: async (id: string, completionNote?: string, completionImageId?: string | null) => {
     const pending = await hasPendingOutbox();
     if (isOnlineAndSynced(pending)) {
       try {
@@ -816,7 +974,7 @@ export const api = {
           `/api/tasks/${encodeURIComponent(id)}/complete`,
           {
             method: 'POST',
-            body: JSON.stringify({ completionNote }),
+            body: JSON.stringify({ completionNote, completionImageId }),
           },
         );
         await putTaskInIdb(res.task);
@@ -829,11 +987,15 @@ export const api = {
     const existing = await getTaskFromIdb(id);
     if (!existing) throw new ApiError('Task not found.', 404);
     const nowIso = new Date().toISOString();
+    const nextCompImg =
+      completionImageId !== undefined ? completionImageId : existing.completionImageId;
     const updated: Task = {
       ...existing,
       status: 'completed',
       completedAt: existing.status === 'completed' && existing.completedAt ? existing.completedAt : nowIso,
       completionNote: completionNote !== undefined ? completionNote : existing.completionNote,
+      completionImageId: nextCompImg,
+      completionImageUrl: nextCompImg ? `/api/images/${nextCompImg}` : null,
       updatedAt: nowIso,
     };
     await putTaskInIdb(updated);
@@ -843,6 +1005,7 @@ export const api = {
       type: 'completeTask',
       taskId: id,
       completionNote,
+      completionImageId,
     });
     return { task: updated, previousStatus: existing.status };
   },
@@ -962,6 +1125,8 @@ export const api = {
       status: 'pending',
       completedAt: null,
       completionNote: '',
+      completionImageId: null,
+      completionImageUrl: null,
       rootTaskId: rootId,
       originDate: existing.originDate ?? existing.scheduledDate,
       carriedFromTaskId: existing.id,
@@ -1075,6 +1240,14 @@ export const api = {
       projects,
       tasks,
     };
+  },
+
+  importBackup: async (data: unknown, mode: 'merge' | 'replace' = 'merge') => {
+    requireOnline('restore a JSON backup');
+    return request<ImportBackupResult>('/api/import', {
+      method: 'POST',
+      body: JSON.stringify({ data, mode }),
+    });
   },
 
   syncNow: () => syncNow({ pullSnapshot: true, notify: true }),

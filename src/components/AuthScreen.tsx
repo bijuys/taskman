@@ -1,28 +1,102 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { CheckSquare, Eye, EyeOff, Lock, ShieldCheck, WifiOff } from 'lucide-react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { Camera, CheckSquare, Eye, EyeOff, Lock, Shield, ShieldCheck, UserPlus, WifiOff } from 'lucide-react';
 import { api, ApiError } from '../api';
 import { useSyncStatus } from '../offline/sync';
 import type { UserAccount } from '../types';
+import { prepareImageForUpload } from '../utils/image';
 import { initAccessibleValidation } from '../utils/validation';
 
 interface AuthScreenProps {
-  initialized: boolean;
+  hasSuperAdmin: boolean;
+  userCount: number;
   onAuthenticated: (user: UserAccount) => void;
 }
 
-export function AuthScreen({ initialized, onAuthenticated }: AuthScreenProps) {
+type AuthMode = 'signin' | 'signup' | 'setup_admin';
+
+export function AuthScreen({ hasSuperAdmin, userCount, onAuthenticated }: AuthScreenProps) {
   const containerRef = useRef<HTMLElement>(null);
+  const avatarFileRef = useRef<HTMLInputElement>(null);
+  const syncStatus = useSyncStatus();
+
+  const initialInvite =
+    typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('invite') || '' : '';
+
+  const [mode, setMode] = useState<AuthMode>(() => {
+    if (initialInvite) return 'signup';
+    if (!hasSuperAdmin && userCount === 0) return 'setup_admin';
+    return 'signin';
+  });
+
+  const [inviteToken, setInviteToken] = useState(initialInvite);
+  const [inviteLockedEmail, setInviteLockedEmail] = useState<string | null>(null);
+  const [inviteNote, setInviteNote] = useState('');
+  const [inviteValid, setInviteValid] = useState<boolean | null>(initialInvite ? null : null);
+
+  const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [signupAvatarFile, setSignupAvatarFile] = useState<File | null>(null);
+  const [signupAvatarPreview, setSignupAvatarPreview] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const syncStatus = useSyncStatus();
 
   useEffect(() => {
     if (!containerRef.current) return;
     return initAccessibleValidation(containerRef.current);
-  }, [initialized]);
+  }, [mode]);
+
+  useEffect(() => {
+    return () => {
+      if (signupAvatarPreview) URL.revokeObjectURL(signupAvatarPreview);
+    };
+  }, [signupAvatarPreview]);
+
+  useEffect(() => {
+    const trimmed = inviteToken.trim();
+    if (!trimmed || mode !== 'signup') {
+      setInviteLockedEmail(null);
+      setInviteNote('');
+      setInviteValid(null);
+      return;
+    }
+    let active = true;
+    api
+      .validateInvite(trimmed)
+      .then((res) => {
+        if (!active) return;
+        setInviteValid(res.valid);
+        setInviteLockedEmail(res.emailLocked ?? null);
+        setInviteNote(res.note ?? '');
+        if (res.emailLocked) setEmail(res.emailLocked);
+        setError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setInviteValid(false);
+        setInviteLockedEmail(null);
+        setError(err instanceof ApiError ? err.message : 'Invalid or expired invitation.');
+      });
+    return () => {
+      active = false;
+    };
+  }, [inviteToken, mode]);
+
+  const handleAvatarChoice = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const prepared = await prepareImageForUpload(file);
+      setSignupAvatarFile(prepared);
+      if (signupAvatarPreview) URL.revokeObjectURL(signupAvatarPreview);
+      setSignupAvatarPreview(URL.createObjectURL(prepared));
+    } catch {
+      setError('Could not process the selected image.');
+    } finally {
+      if (avatarFileRef.current) avatarFileRef.current.value = '';
+    }
+  };
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -37,10 +111,37 @@ export function AuthScreen({ initialized, onAuthenticated }: AuthScreenProps) {
 
     setSubmitting(true);
     try {
-      const result = initialized
-        ? await api.login(email.trim(), password)
-        : await api.setupAccount(email.trim(), password);
-      onAuthenticated(result.user);
+      let signedUser: UserAccount;
+
+      if (mode === 'setup_admin') {
+        const res = await api.setupSuperAdmin(email.trim(), password, displayName.trim());
+        signedUser = res.user;
+      } else if (mode === 'signup') {
+        const res = await api.signupWithInvite({
+          token: inviteToken.trim(),
+          email: email.trim(),
+          password,
+          displayName: displayName.trim(),
+        });
+        signedUser = res.user;
+        if (signupAvatarFile) {
+          try {
+            const img = await api.uploadImage(signupAvatarFile);
+            const prof = await api.updateProfile({ avatarImageId: img.imageId });
+            signedUser = prof.user;
+          } catch {
+            // Signup already succeeded; user can retry avatar upload inside Profile settings
+          }
+        }
+      } else {
+        const res = await api.login(email.trim(), password);
+        signedUser = res.user;
+      }
+
+      if (window.location.search.includes('invite=')) {
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+      onAuthenticated(signedUser);
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
@@ -51,6 +152,8 @@ export function AuthScreen({ initialized, onAuthenticated }: AuthScreenProps) {
       setSubmitting(false);
     }
   };
+
+  const isPasswordNew = mode === 'signup' || mode === 'setup_admin';
 
   return (
     <main ref={containerRef} className="auth-viewport">
@@ -64,18 +167,96 @@ export function AuthScreen({ initialized, onAuthenticated }: AuthScreenProps) {
               MyTasks
             </h1>
             <p className="auth-subtitle">
-              {initialized
-                ? 'Private workspace — sign in to continue'
-                : 'First-time setup — create your private access'}
+              {mode === 'setup_admin'
+                ? 'Create your Super Admin account'
+                : mode === 'signup'
+                  ? 'Accept invitation & create your workspace'
+                  : 'Private workspace — sign in to continue'}
             </p>
           </div>
         </div>
 
-        {!initialized ? (
-          <div className="alert-banner alert-info">
+        <div className="segmented-tabs" role="tablist" aria-label="Authentication mode" style={{ inlineSize: '100%' }}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'signin'}
+            className="segmented-tab"
+            style={{
+              flex: 1,
+              backgroundColor: mode === 'signin' ? 'var(--accent)' : undefined,
+              color: mode === 'signin' ? 'var(--accent-contrast)' : undefined,
+            }}
+            onClick={() => {
+              setMode('signin');
+              setError(null);
+            }}
+          >
+            Sign In
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'signup'}
+            className="segmented-tab"
+            style={{
+              flex: 1,
+              backgroundColor: mode === 'signup' ? 'var(--accent)' : undefined,
+              color: mode === 'signup' ? 'var(--accent-contrast)' : undefined,
+            }}
+            onClick={() => {
+              setMode('signup');
+              setError(null);
+            }}
+          >
+            Invite Sign Up
+          </button>
+          {!hasSuperAdmin ? (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'setup_admin'}
+              className="segmented-tab"
+              style={{
+                flex: 1,
+                backgroundColor: mode === 'setup_admin' ? 'var(--accent)' : undefined,
+                color: mode === 'setup_admin' ? 'var(--accent-contrast)' : undefined,
+              }}
+              onClick={() => {
+                setMode('setup_admin');
+                setError(null);
+              }}
+            >
+              Super Admin
+            </button>
+          ) : null}
+        </div>
+
+        {mode === 'setup_admin' ? (
+          <div className="alert-banner alert-info" style={{ marginTop: '0.875rem' }}>
+            <Shield size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>
+              {userCount > 0
+                ? `Existing database detected (${userCount} user account${userCount === 1 ? '' : 's'} retained as standard users). Create a new Super Admin account using a separate email.`
+                : 'Initial setup: create the Super Admin account to invite users and manage database backups.'}
+            </span>
+          </div>
+        ) : null}
+
+        {mode === 'signup' && inviteValid ? (
+          <div className="alert-banner alert-success" style={{ marginTop: '0.875rem' }}>
+            <UserPlus size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>
+              Invitation verified{inviteNote ? ` — ${inviteNote}` : ''}. Free private access included.
+            </span>
+          </div>
+        ) : null}
+
+        {mode === 'signin' && !hasSuperAdmin && userCount > 0 ? (
+          <div className="alert-banner alert-info" style={{ marginTop: '0.875rem' }}>
             <ShieldCheck size={18} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
             <span>
-              Single-user private mode: set your email and password once. You can change your password anytime inside your private area.
+              Existing users can sign in below. Switch to <strong>Super Admin</strong> above to create the new Super Admin account.
             </span>
           </div>
         ) : null}
@@ -83,7 +264,7 @@ export function AuthScreen({ initialized, onAuthenticated }: AuthScreenProps) {
         {!syncStatus.online ? (
           <div className="alert-banner alert-danger" role="status" style={{ marginTop: '0.875rem' }}>
             <WifiOff size={17} aria-hidden="true" style={{ flexShrink: 0, marginTop: 2 }} />
-            <span>You are currently offline. Connect to your server to sign in on this device.</span>
+            <span>You are currently offline. Connect to your server to sign in or register.</span>
           </div>
         ) : null}
 
@@ -95,6 +276,77 @@ export function AuthScreen({ initialized, onAuthenticated }: AuthScreenProps) {
         ) : null}
 
         <form className="auth-form" method="post" onSubmit={handleSubmit} noValidate>
+          {mode === 'signup' ? (
+            <div className="field">
+              <label htmlFor="auth-invite-code">
+                Invitation Code <span aria-hidden="true">*</span>
+              </label>
+              <input
+                id="auth-invite-code"
+                name="inviteToken"
+                type="text"
+                className="input"
+                value={inviteToken}
+                onChange={(e) => setInviteToken(e.target.value)}
+                placeholder="Paste invitation code or open invite link"
+                autoComplete="off"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                required
+              />
+            </div>
+          ) : null}
+
+          {mode !== 'signin' ? (
+            <div className="field">
+              <label htmlFor="auth-display-name">Display Name (Optional)</label>
+              <input
+                id="auth-display-name"
+                name="displayName"
+                type="text"
+                className="input"
+                autoComplete="name"
+                maxLength={80}
+                placeholder="Your name"
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+              />
+            </div>
+          ) : null}
+
+          {mode === 'signup' ? (
+            <div className="field">
+              <span style={{ fontSize: '0.875rem', fontWeight: 600 }}>Profile Picture (Optional)</span>
+              <input
+                ref={avatarFileRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                className="visually-hidden"
+                aria-label="Choose profile picture"
+                onChange={(e) => void handleAvatarChoice(e)}
+              />
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+                {signupAvatarPreview ? (
+                  <img
+                    src={signupAvatarPreview}
+                    alt="Selected profile preview"
+                    className="user-avatar-img"
+                    style={{ inlineSize: 48, blockSize: 48 }}
+                  />
+                ) : null}
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => avatarFileRef.current?.click()}
+                >
+                  <Camera size={15} aria-hidden="true" />
+                  <span>{signupAvatarPreview ? 'Change Photo' : 'Add Profile Photo'}</span>
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           <div className="field">
             <label htmlFor="auth-email">
               Email <span aria-hidden="true">*</span>
@@ -108,6 +360,7 @@ export function AuthScreen({ initialized, onAuthenticated }: AuthScreenProps) {
               type="email"
               className="input"
               value={email}
+              readOnly={Boolean(mode === 'signup' && inviteLockedEmail)}
               onChange={(e) => {
                 setEmail(e.target.value);
                 e.target.setCustomValidity('');
@@ -123,7 +376,7 @@ export function AuthScreen({ initialized, onAuthenticated }: AuthScreenProps) {
               aria-describedby="auth-email-hint"
               data-error="auth-email-error"
               required
-              autoFocus
+              autoFocus={mode === 'signin'}
             />
             <div id="auth-email-error" className="field-error">
               <span role="img" aria-label="Error">⚠</span> Enter a valid email address such as you@example.com.
@@ -135,7 +388,7 @@ export function AuthScreen({ initialized, onAuthenticated }: AuthScreenProps) {
               Password <span aria-hidden="true">*</span>
             </label>
             <span id="auth-password-hint" className="field-hint">
-              {initialized ? 'Enter your private password.' : 'Minimum 8 characters.'}
+              {isPasswordNew ? 'Minimum 8 characters.' : 'Enter your password.'}
             </span>
             <div className="password-wrap">
               <input
@@ -150,11 +403,13 @@ export function AuthScreen({ initialized, onAuthenticated }: AuthScreenProps) {
                 }}
                 onInvalid={(e) => {
                   e.currentTarget.setCustomValidity(
-                    initialized ? 'Please enter your password.' : 'Password must be at least 8 characters.',
+                    isPasswordNew
+                      ? 'Password must be at least 8 characters.'
+                      : 'Please enter your password.',
                   );
                 }}
-                autoComplete={initialized ? 'current-password' : 'new-password'}
-                minLength={initialized ? 1 : 8}
+                autoComplete={isPasswordNew ? 'new-password' : 'current-password'}
+                minLength={isPasswordNew ? 8 : 1}
                 enterKeyHint="done"
                 aria-describedby="auth-password-hint"
                 data-error="auth-password-error"
@@ -172,18 +427,24 @@ export function AuthScreen({ initialized, onAuthenticated }: AuthScreenProps) {
             </div>
             <div id="auth-password-error" className="field-error">
               <span role="img" aria-label="Error">⚠</span>{' '}
-              {initialized ? 'Please enter your password.' : 'Password must be at least 8 characters.'}
+              {isPasswordNew
+                ? 'Password must be at least 8 characters.'
+                : 'Please enter your password.'}
             </div>
           </div>
 
           <button type="submit" className="btn btn-primary" disabled={submitting}>
             {submitting
-              ? initialized
-                ? 'Signing in…'
-                : 'Creating workspace…'
-              : initialized
-                ? 'Sign In'
-                : 'Create & Enter MyTasks'}
+              ? mode === 'setup_admin'
+                ? 'Creating Super Admin…'
+                : mode === 'signup'
+                  ? 'Creating account…'
+                  : 'Signing in…'
+              : mode === 'setup_admin'
+                ? 'Create Super Admin & Enter'
+                : mode === 'signup'
+                  ? 'Create Account & Enter'
+                  : 'Sign In'}
           </button>
         </form>
       </section>
