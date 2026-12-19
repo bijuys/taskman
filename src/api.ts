@@ -1366,7 +1366,7 @@ export const api = {
     ]);
     return {
       exportedAt: new Date().toISOString(),
-      app: 'MyTasks',
+      app: 'Taskman',
       offlineSnapshot: true,
       categories,
       projects,

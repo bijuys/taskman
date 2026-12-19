@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 128" fill="none">
+  <defs>
+    <linearGradient id="taskman-logo-bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563eb" />
+      <stop offset="100%" stop-color="#4f46e5" />
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="30" fill="url(#taskman-logo-bg)" />
+  <path d="M87 40A34 34 0 1 0 87 88" stroke="#ffffff" stroke-width="13" stroke-linecap="round" />
+  <path d="M56 65L68 77L99 46" stroke="#4ade80" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="154" y="81" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="56" font-weight="800" letter-spacing="-1.8" fill="#0f172a">Task<tspan fill="#2563eb">man</tspan></text>
+</svg>

@@ -102,7 +102,7 @@ export function SettingsView({
   const handleInstallApp = async () => {
     const outcome = await pwa.triggerInstall();
     if (outcome === 'accepted') {
-      onNotify('MyTasks installed on this device.');
+      onNotify('Taskman installed on this device.');
     }
   };
 
@@ -223,10 +223,10 @@ export function SettingsView({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `mytasks-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `taskman-backup-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
       URL.revokeObjectURL(url);
-      onNotify('Downloaded MyTasks JSON backup.');
+      onNotify('Downloaded Taskman JSON backup.');
     } catch {
       onNotify('Failed to export backup.');
     }

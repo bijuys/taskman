@@ -37,12 +37,12 @@ import { ImageLightbox } from './components/ImageLightbox';
 import { ToastRegion } from './components/ToastRegion';
 
 const TAB_TITLES: Record<ActiveTab, string> = {
-  tasks: 'Daily Tasks | MyTasks',
-  calendar: 'Calendar | MyTasks',
-  analytics: 'Performance Reports | MyTasks',
-  categories: 'Categories & Projects | MyTasks',
-  settings: 'Profile & Settings | MyTasks',
-  admin: 'Super Admin | MyTasks',
+  tasks: 'Daily Tasks | Taskman',
+  calendar: 'Calendar | Taskman',
+  analytics: 'Performance Reports | Taskman',
+  categories: 'Categories & Projects | Taskman',
+  settings: 'Profile & Settings | Taskman',
+  admin: 'Super Admin | Taskman',
 };
 
 const VALID_TABS = new Set<ActiveTab>(['tasks', 'calendar', 'analytics', 'categories', 'settings', 'admin']);
@@ -262,9 +262,9 @@ export function App() {
 
   useEffect(() => {
     if (!auth) {
-      document.title = 'MyTasks';
+      document.title = 'Taskman';
     } else if (!auth.authenticated) {
-      document.title = auth.initialized ? 'Sign In | MyTasks' : 'Setup | MyTasks';
+      document.title = auth.initialized ? 'Sign In | Taskman' : 'Setup | Taskman';
     } else {
       document.title = TAB_TITLES[activeTab];
     }

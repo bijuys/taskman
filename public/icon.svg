@@ -1,11 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
   <defs>
-    <linearGradient id="bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+    <linearGradient id="taskman-bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#2563eb" />
       <stop offset="100%" stop-color="#4f46e5" />
     </linearGradient>
   </defs>
-  <rect width="128" height="128" rx="30" fill="url(#bg)" />
-  <rect x="26" y="30" width="76" height="68" rx="14" fill="rgba(255,255,255,0.14)" stroke="rgba(255,255,255,0.35)" stroke-width="2" />
-  <path d="M44 65L57 78L86 49" stroke="#ffffff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round" />
+  <rect width="128" height="128" rx="30" fill="url(#taskman-bg)" />
+  <path d="M87 40A34 34 0 1 0 87 88" stroke="#ffffff" stroke-width="13" stroke-linecap="round" />
+  <path d="M56 65L68 77L99 46" stroke="#4ade80" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" />
 </svg>

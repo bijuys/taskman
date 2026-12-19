@@ -71,7 +71,7 @@ function configureSystemTlsCertificates(): void {
 }
 
 process.on('unhandledRejection', (reason) => {
-  console.error('[MyTasks] Unhandled promise rejection:', reason);
+  console.error('[Taskman] Unhandled promise rejection:', reason);
 });
 
 loadDotEnvIfPresent();
@@ -88,7 +88,7 @@ const imageStorage = (() => {
   try {
     return createImageStorageFromEnv();
   } catch (err) {
-    console.warn('[MyTasks] Failed to initialize S3 image storage, using SQLite:', err);
+    console.warn('[Taskman] Failed to initialize S3 image storage, using SQLite:', err);
     return createSqliteImageStorage();
   }
 })();
@@ -96,17 +96,17 @@ const dbCloudSync = (() => {
   try {
     return createDbCloudSyncFromEnv();
   } catch (err) {
-    console.warn('[MyTasks] Failed to initialize S3 DB cloud sync, continuing without it:', err);
+    console.warn('[Taskman] Failed to initialize S3 DB cloud sync, continuing without it:', err);
     return createNoopDbCloudSync();
   }
 })();
 
 if (!isDatabaseOutsideAppDir(box.dbPath)) {
   console.warn(
-    `[MyTasks] WARNING: Database path "${box.dbPath}" is inside the app directory. Set MYTASKS_DB_PATH=~/mytasks-data/mytasks.db so auto-deploys never overwrite user data.`,
+    `[Taskman] WARNING: Database path "${box.dbPath}" is inside the app directory. Set MYTASKS_DB_PATH=~/mytasks-data/mytasks.db so auto-deploys never overwrite user data.`,
   );
 } else {
-  console.log(`[MyTasks] Persistent database path active (outside app dir): ${box.dbPath}`);
+  console.log(`[Taskman] Persistent database path active (outside app dir): ${box.dbPath}`);
 }
 
 // Optional non-interactive super admin bootstrap via environment variables
@@ -129,9 +129,9 @@ if (envAdminEmail && envAdminPass.length >= 8 && !hasSuperAdmin(box.db)) {
 
 const app = createApp(box, { imageStorage, dbCloudSync });
 if (imageStorage.mode === 's3') {
-  console.log(`[MyTasks] Image storage active: S3 bucket "${imageStorage.bucketName}" (WebP).`);
+  console.log(`[Taskman] Image storage active: S3 bucket "${imageStorage.bucketName}" (WebP).`);
 } else {
-  console.log('[MyTasks] Image storage active: SQLite (WebP).');
+  console.log('[Taskman] Image storage active: SQLite (WebP).');
 }
 
 const clientDist = path.join(process.cwd(), 'dist', 'client');
@@ -171,14 +171,14 @@ const hostname = process.env.HOST?.trim() || '0.0.0.0';
 // Listen immediately so hosting reverse proxies (Hostinger / LiteSpeed) never time out with 503.
 const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
   console.log(
-    `MyTasks server listening on http://localhost:${info.port} (network: ${hostname}:${info.port})`,
+    `Taskman server listening on http://localhost:${info.port} (network: ${hostname}:${info.port})`,
   );
 });
 
 // If local DB started empty and S3 cloud sync is active, recover in the background without blocking boot.
 if (dbCloudSync.enabled && getUserCount(box.db) === 0) {
   void dbCloudSync.restoreEmptyLiveBoxFromS3IfPresent(box).catch((err) => {
-    console.warn('[MyTasks] Background S3 startup DB restore skipped:', err);
+    console.warn('[Taskman] Background S3 startup DB restore skipped:', err);
   });
 }
 
@@ -186,7 +186,7 @@ let shuttingDown = false;
 const handleShutdown = async (signal: string) => {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`[MyTasks] Received ${signal}; closing server...`);
+  console.log(`[Taskman] Received ${signal}; closing server...`);
   try {
     (server as { closeAllConnections?: () => void }).closeAllConnections?.();
     server.close();

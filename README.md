@@ -1,6 +1,6 @@
-# MyTasks
+# Taskman
 
-A multi-user invite-only SaaS & mobile offline-capable PWA for daily task planning, calendar heatmaps, and performance growth analytics.
+A multi-user invite-only SaaS & mobile offline-capable PWA for daily task planning, calendar heatmaps, motivational daily quotes, and performance growth analytics.
 
 ## Features
 

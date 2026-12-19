@@ -17,6 +17,7 @@ import {
 import type { SyncStatus } from '../offline/sync';
 import type { UserAccount } from '../types';
 import { usePwaInstall } from '../utils/pwaInstall';
+import { TaskmanMark, TaskmanWordmark } from './TaskmanLogo';
 import { UserAvatar } from './UserAvatar';
 
 export type ActiveTab = 'tasks' | 'calendar' | 'analytics' | 'categories' | 'settings' | 'admin';
@@ -150,10 +151,8 @@ export function NavShell({
     <>
       <header className="mobile-topbar">
         <div className="mobile-brand">
-          <div className="brand-mark" style={{ inlineSize: 34, blockSize: 34, borderRadius: 10 }} aria-hidden="true">
-            <CheckSquare size={18} strokeWidth={2.5} />
-          </div>
-          <span>MyTasks</span>
+          <TaskmanMark size={34} className="taskman-brand-shadow" />
+          <TaskmanWordmark />
         </div>
 
         <div className="mobile-topbar-actions">
@@ -183,11 +182,11 @@ export function NavShell({
 
       <aside className="desktop-sidebar">
         <div className="sidebar-brand">
-          <div className="brand-mark" aria-hidden="true">
-            <CheckSquare size={22} strokeWidth={2.5} />
-          </div>
+          <TaskmanMark size={42} className="taskman-brand-shadow" />
           <div>
-            <p className="sidebar-brand-title">MyTasks</p>
+            <p className="sidebar-brand-title">
+              <TaskmanWordmark />
+            </p>
             <p className="sidebar-brand-sub">
               {user.role === 'super_admin' ? 'Super Admin Workspace' : 'Private Workspace'}
             </p>

@@ -9,7 +9,7 @@ const db = new Database(dbPath);
 const users = db.prepare('SELECT id, email, role FROM users ORDER BY id ASC').all();
 
 if (users.length === 0) {
-  console.log('No account initialized yet. Open MyTasks in your browser to create the Super Admin account.');
+  console.log('No account initialized yet. Open Taskman in your browser to create the Super Admin account.');
   process.exit(0);
 }
 

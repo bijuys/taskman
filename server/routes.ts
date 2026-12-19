@@ -1995,7 +1995,7 @@ export function createApp(
 
     return c.json({
       exportedAt: new Date().toISOString(),
-      app: 'MyTasks',
+      app: 'Taskman',
       categories,
       projects,
       tasks: tasks.map(serializeTask),

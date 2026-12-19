@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "MyTasks",
-  "short_name": "MyTasks",
+  "name": "Taskman",
+  "short_name": "Taskman",
   "description": "Private single-user daily task manager, calendar heatmap, and performance growth tracker.",
   "start_url": "/",
   "scope": "/",

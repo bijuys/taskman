@@ -211,10 +211,10 @@ export function adoptDatabaseIfPresent(sourcePath: string, targetPath: string): 
     }
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
     fs.copyFileSync(sourcePath, targetPath);
-    console.log(`[MyTasks] Migrated existing database from "${sourcePath}" to persistent path "${targetPath}".`);
+    console.log(`[Taskman] Migrated existing database from "${sourcePath}" to persistent path "${targetPath}".`);
     return true;
   } catch (err) {
-    console.warn(`[MyTasks] Could not adopt existing database from "${sourcePath}":`, err);
+    console.warn(`[Taskman] Could not adopt existing database from "${sourcePath}":`, err);
     return false;
   }
 }
@@ -273,7 +273,7 @@ function openSqliteConnection(resolvedPath: string, allowEnvFallback: boolean): 
         try {
           const fallbackDb = tryOpenSqliteWithPragmas(candidate);
           console.error(
-            `[MyTasks] Cannot open DB at "${resolvedPath}" (${code || (err instanceof Error ? err.message : 'error')}); using fallback "${candidate}".`,
+            `[Taskman] Cannot open DB at "${resolvedPath}" (${code || (err instanceof Error ? err.message : 'error')}); using fallback "${candidate}".`,
           );
           return fallbackDb;
         } catch {

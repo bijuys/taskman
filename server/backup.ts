@@ -79,7 +79,7 @@ export async function restoreSqliteDatabaseFromBuffer(
         .all() as Array<{ name: string }>;
       const names = new Set(tables.map((t) => t.name));
       if (!names.has('users') || !names.has('tasks') || !names.has('categories')) {
-        throw new Error('Uploaded database does not contain MyTasks tables (users, categories, tasks).');
+        throw new Error('Uploaded database does not contain Taskman tables (users, categories, tasks).');
       }
     } finally {
       probe.close();

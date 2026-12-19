@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { Camera, CheckSquare, Download, Eye, EyeOff, Lock, Shield, ShieldCheck, Smartphone, UserPlus, WifiOff } from 'lucide-react';
+import { Camera, Download, Eye, EyeOff, Lock, Shield, ShieldCheck, Smartphone, UserPlus, WifiOff } from 'lucide-react';
 import { api, ApiError } from '../api';
 import { useSyncStatus } from '../offline/sync';
 import type { UserAccount } from '../types';
 import { prepareImageForUpload } from '../utils/image';
 import { usePwaInstall } from '../utils/pwaInstall';
 import { initAccessibleValidation } from '../utils/validation';
+import { TaskmanMark, TaskmanWordmark } from './TaskmanLogo';
 
 interface AuthScreenProps {
   hasSuperAdmin: boolean;
@@ -161,12 +162,10 @@ export function AuthScreen({ hasSuperAdmin, userCount, onAuthenticated }: AuthSc
     <main ref={containerRef} className="auth-viewport">
       <section className="auth-card" aria-labelledby="auth-heading">
         <div className="auth-brand">
-          <div className="brand-mark" aria-hidden="true">
-            <CheckSquare size={22} strokeWidth={2.5} />
-          </div>
+          <TaskmanMark size={44} className="taskman-brand-shadow" />
           <div>
             <h1 id="auth-heading" className="auth-title">
-              MyTasks
+              <TaskmanWordmark />
             </h1>
             <p className="auth-subtitle">
               {mode === 'setup_admin'
@@ -458,7 +457,7 @@ export function AuthScreen({ hasSuperAdmin, userCount, onAuthenticated }: AuthSc
               onClick={() => void pwa.triggerInstall()}
             >
               <Download size={16} aria-hidden="true" />
-              <span>Save MyTasks App to Device</span>
+              <span>Save Taskman App to Device</span>
             </button>
           </div>
         ) : !pwa.standalone && pwa.isIos ? (

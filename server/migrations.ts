@@ -413,7 +413,7 @@ function createPreMigrationSafetyBackup(
     pruneOldPreMigrateBackups(dbFilePath);
     return backupPath;
   } catch (err) {
-    console.warn(`[MyTasks] Could not write pre-upgrade backup "${backupPath}":`, err);
+    console.warn(`[Taskman] Could not write pre-upgrade backup "${backupPath}":`, err);
     return null;
   }
 }
@@ -478,7 +478,7 @@ export function runDatabaseMigrations(
   const targetVersion = pending.at(-1)!.version;
   const backupPath = createPreMigrationSafetyBackup(db, resolvedPath, fromVersion, targetVersion);
   if (backupPath) {
-    console.log(`[MyTasks] Created pre-upgrade safety backup: ${backupPath}`);
+    console.log(`[Taskman] Created pre-upgrade safety backup: ${backupPath}`);
   }
 
   for (const migration of pending) {

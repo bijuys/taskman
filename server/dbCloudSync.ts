@@ -238,7 +238,7 @@ export function createS3DbCloudSync(options: {
         return { uploaded: false, key: null, reason: 'db_closed' };
       }
       lastError = err instanceof Error ? err.message : 'S3 DB sync failed.';
-      console.warn('[MyTasks] S3 DB sync error:', lastError);
+      console.warn('[Taskman] S3 DB sync error:', lastError);
       throw err;
     } finally {
       inFlight = null;
@@ -284,7 +284,7 @@ export function createS3DbCloudSync(options: {
       lastRestoreAt = new Date().toISOString();
       lastError = null;
       console.log(
-        `[MyTasks] Auto-restored SQLite database (${check.userCount} user(s)) from s3://${options.bucket}/${latestKey} -> ${targetDbPath}.`,
+        `[Taskman] Auto-restored SQLite database (${check.userCount} user(s)) from s3://${options.bucket}/${latestKey} -> ${targetDbPath}.`,
       );
       return true;
     },
@@ -316,7 +316,7 @@ export function createS3DbCloudSync(options: {
       lastRestoreAt = new Date().toISOString();
       lastError = null;
       console.log(
-        `[MyTasks] Auto-restored SQLite database (${check.userCount} user(s)) from s3://${options.bucket}/${latestKey} into active runtime.`,
+        `[Taskman] Auto-restored SQLite database (${check.userCount} user(s)) from s3://${options.bucket}/${latestKey} into active runtime.`,
       );
       return true;
     },
