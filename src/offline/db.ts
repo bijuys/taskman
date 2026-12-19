@@ -4,6 +4,7 @@ import type {
   AuthStatus,
   Category,
   Project,
+  Quote,
   Task,
 } from '../types';
 
@@ -42,6 +43,8 @@ export interface ServerSnapshot {
   categories: Category[];
   projects: Project[];
   tasks: Task[];
+  quotes?: Quote[];
+  aiConfigured?: boolean;
 }
 
 export type OutboxOp =
@@ -373,6 +376,13 @@ export async function saveSnapshotToIdb(snapshot: ServerSnapshot): Promise<void>
   taskStore.clear();
   for (const task of snapshot.tasks) taskStore.put(task);
 
+  if (Array.isArray(snapshot.quotes)) {
+    metaStore.put({ key: 'quotes', value: snapshot.quotes });
+  }
+  if (typeof snapshot.aiConfigured === 'boolean') {
+    metaStore.put({ key: 'aiConfigured', value: snapshot.aiConfigured });
+  }
+
   const nowIso = new Date().toISOString();
   metaStore.put({ key: 'snapshotLoadedAt', value: nowIso });
   metaStore.put({ key: 'lastSyncAt', value: nowIso });
@@ -465,6 +475,30 @@ export async function addOutboxOp(op: OutboxOp): Promise<number> {
   const key = await idbReq(tx.objectStore('outbox').add(op));
   await txDone(tx);
   return Number(key);
+}
+
+export async function getCachedQuotesFromIdb(): Promise<Quote[]> {
+  const cached = await getMeta<Quote[]>('quotes');
+  return Array.isArray(cached) ? cached : [];
+}
+
+export async function setCachedQuotesInIdb(quotes: Quote[], aiConfigured?: boolean): Promise<void> {
+  await setMeta('quotes', quotes);
+  if (typeof aiConfigured === 'boolean') {
+    await setMeta('aiConfigured', aiConfigured);
+  }
+}
+
+export async function updateCachedQuoteInIdb(quote: Quote): Promise<void> {
+  const current = await getCachedQuotesFromIdb();
+  const idx = current.findIndex((q) => q.id === quote.id);
+  if (idx >= 0) {
+    const next = [...current];
+    next[idx] = quote;
+    await setMeta('quotes', next);
+  } else if (quote.isActive) {
+    await setMeta('quotes', [quote, ...current]);
+  }
 }
 
 export async function deleteOutboxOp(seq: number): Promise<void> {

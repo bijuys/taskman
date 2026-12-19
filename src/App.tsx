@@ -16,6 +16,7 @@ import type {
   Category,
   DayTasksResponse,
   Project,
+  Quote,
   Task,
   ThemePreference,
   ToastItem,
@@ -68,6 +69,12 @@ export function App() {
   const [dayData, setDayData] = useState<DayTasksResponse | null>(null);
   const [loadingDay, setLoadingDay] = useState(false);
   const [refreshTrigger, setRefreshTrigger] = useState(0);
+
+  // Daily Motivational Quote (random per app opening, dismissible per opening)
+  const [sessionQuote, setSessionQuote] = useState<Quote | null>(null);
+  const [quoteDismissed, setQuoteDismissed] = useState(false);
+  const [aiConfigured, setAiConfigured] = useState(false);
+  const quoteInitializedRef = useRef(false);
 
   // Modals
   const [taskModalOpen, setTaskModalOpen] = useState(false);
@@ -163,6 +170,10 @@ export function App() {
     setCategories([]);
     setProjects([]);
     setDayData(null);
+    setSessionQuote(null);
+    setQuoteDismissed(false);
+    setAiConfigured(false);
+    quoteInitializedRef.current = false;
     setToasts([]);
     setTaskModalOpen(false);
     setReschedulingTask(null);
@@ -322,6 +333,65 @@ export function App() {
     void loadDayTasks(selectedDate);
   }, [auth?.authenticated, selectedDate, refreshTrigger, loadDayTasks]);
 
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    let cancelled = false;
+
+    const loadOpeningQuote = async () => {
+      if (!quoteInitializedRef.current) {
+        quoteInitializedRef.current = true;
+        let lastId: string | null = null;
+        try {
+          lastId = localStorage.getItem('mytasks_last_quote_id');
+        } catch {
+          // Ignore storage restrictions
+        }
+        try {
+          const res = await api.getRandomQuote(lastId);
+          if (cancelled) return;
+          setAiConfigured(res.aiConfigured);
+          if (res.quote) {
+            setSessionQuote(res.quote);
+            try {
+              localStorage.setItem('mytasks_last_quote_id', res.quote.id);
+            } catch {
+              // Ignore storage restrictions
+            }
+          }
+        } catch {
+          // Non-blocking: quote is optional enhancement
+        }
+        return;
+      }
+
+      try {
+        const res = await api.getQuotes();
+        if (cancelled) return;
+        setAiConfigured(res.aiConfigured);
+        setSessionQuote((prev) => {
+          if (!prev) {
+            const first = res.quotes[Math.floor(Math.random() * res.quotes.length)] ?? null;
+            return first;
+          }
+          const updated = res.quotes.find((q) => q.id === prev.id);
+          return updated ?? (res.quotes[0] ?? null);
+        });
+      } catch {
+        // Ignore transient errors
+      }
+    };
+
+    void loadOpeningQuote();
+    return () => {
+      cancelled = true;
+    };
+  }, [auth?.authenticated, refreshTrigger]);
+
+  const handleExplainQuote = useCallback(async (quoteId: string) => {
+    const res = await api.explainQuote(quoteId);
+    setSessionQuote((prev) => (prev && prev.id === quoteId ? res.quote : prev));
+  }, []);
+
   const handleAuthenticated = (user: UserAccount) => {
     const today = todayPlainDateString();
     setSelectedDate(today);
@@ -424,6 +494,11 @@ export function App() {
               loading={loadingDay}
               categories={categories}
               projects={projects}
+              quote={sessionQuote}
+              quoteDismissed={quoteDismissed}
+              aiConfigured={aiConfigured}
+              onDismissQuote={() => setQuoteDismissed(true)}
+              onExplainQuote={handleExplainQuote}
               onRefresh={triggerGlobalRefresh}
               onNewTask={openNewTaskModal}
               onEditTask={openEditTaskModal}

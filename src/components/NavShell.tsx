@@ -5,6 +5,7 @@ import {
   Check,
   CheckSquare,
   CloudUpload,
+  Download,
   FolderKanban,
   LogOut,
   Plus,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { SyncStatus } from '../offline/sync';
 import type { UserAccount } from '../types';
+import { usePwaInstall } from '../utils/pwaInstall';
 import { UserAvatar } from './UserAvatar';
 
 export type ActiveTab = 'tasks' | 'calendar' | 'analytics' | 'categories' | 'settings' | 'admin';
@@ -135,6 +137,7 @@ export function NavShell({
   onSyncNow,
   onOpenSyncSettings,
 }: NavShellProps) {
+  const pwa = usePwaInstall();
   const navItems =
     user.role === 'super_admin'
       ? [
@@ -160,6 +163,17 @@ export function NavShell({
             onOpenSyncSettings={onOpenSyncSettings}
             compact
           />
+          {pwa.canInstallPrompt && !pwa.standalone ? (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => void pwa.triggerInstall()}
+              aria-label="Install app on device"
+            >
+              <Download size={15} aria-hidden="true" />
+              <span>Install</span>
+            </button>
+          ) : null}
           <button type="button" className="btn btn-primary btn-sm" onClick={onQuickAddTask}>
             <Plus size={16} aria-hidden="true" />
             <span>New</span>
@@ -213,6 +227,16 @@ export function NavShell({
             onSyncNow={onSyncNow}
             onOpenSyncSettings={onOpenSyncSettings}
           />
+          {pwa.canInstallPrompt && !pwa.standalone ? (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => void pwa.triggerInstall()}
+            >
+              <Download size={15} aria-hidden="true" />
+              <span>Install App</span>
+            </button>
+          ) : null}
           <div className="sidebar-user-row">
             <UserAvatar
               avatarUrl={user.avatarUrl}

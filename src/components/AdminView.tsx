@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
+  Bot,
   Copy,
   DatabaseBackup,
   Edit3,
+  Eye,
+  EyeOff,
   KeyRound,
   Link2,
   LogOut,
   Plus,
+  Quote as QuoteIcon,
   RefreshCw,
   Shield,
   ShieldOff,
+  Sparkles,
   Trash2,
   Upload,
   UserCheck,
@@ -19,7 +24,14 @@ import {
 } from 'lucide-react';
 import { api, ApiError } from '../api';
 import type { SyncStatus } from '../offline/sync';
-import type { AdminInvite, AdminOverview, AdminUser } from '../types';
+import type {
+  AdminAiSettings,
+  AdminInvite,
+  AdminOverview,
+  AdminUser,
+  AiProvider,
+  Quote,
+} from '../types';
 import { attachLightDismissFallback, closeDialogAnimated } from '../utils/dialog';
 import { UserAvatar } from './UserAvatar';
 
@@ -54,7 +66,31 @@ export function AdminView({
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [invites, setInvites] = useState<AdminInvite[]>([]);
+  const [quotes, setQuotes] = useState<Quote[]>([]);
+  const [aiSettings, setAiSettings] = useState<AdminAiSettings | null>(null);
+  const [aiConfigured, setAiConfigured] = useState(false);
   const [loading, setLoading] = useState(true);
+
+  // AI settings form state
+  const [aiProvider, setAiProvider] = useState<AiProvider | ''>('');
+  const [aiModel, setAiModel] = useState('');
+  const [aiApiKeyDraft, setAiApiKeyDraft] = useState('');
+  const [showAiKey, setShowAiKey] = useState(false);
+  const [savingAi, setSavingAi] = useState(false);
+
+  // Quote manager form state
+  const [editingQuote, setEditingQuote] = useState<Quote | null>(null);
+  const [quoteText, setQuoteText] = useState('');
+  const [quoteAuthor, setQuoteAuthor] = useState('');
+  const [quoteMeaning, setQuoteMeaning] = useState('');
+  const [quoteActive, setQuoteActive] = useState(true);
+  const [generateAiOnSave, setGenerateAiOnSave] = useState(false);
+  const [savingQuote, setSavingQuote] = useState(false);
+  const [generatingQuoteId, setGeneratingQuoteId] = useState<string | null>(null);
+  const [deletingQuote, setDeletingQuote] = useState<Quote | null>(null);
+  const [deletingQuoteBusy, setDeletingQuoteBusy] = useState(false);
+  const deleteQuoteDialogRef = useRef<HTMLDialogElement>(null);
+  const deleteQuoteTitleId = useId();
 
   // Create invite state
   const [inviteEmail, setInviteEmail] = useState('');
@@ -104,14 +140,21 @@ export function AdminView({
     }
     setLoading(true);
     try {
-      const [ov, usr, inv] = await Promise.all([
+      const [ov, usr, inv, qRes, aiRes] = await Promise.all([
         api.getAdminOverview(),
         api.getAdminUsers(),
         api.getAdminInvites(),
+        api.getAdminQuotes(),
+        api.getAdminAiSettings(),
       ]);
       setOverview(ov);
       setUsers(usr.users);
       setInvites(inv.invites);
+      setQuotes(qRes.quotes);
+      setAiConfigured(qRes.aiConfigured);
+      setAiSettings(aiRes.settings);
+      setAiProvider(aiRes.settings.provider);
+      setAiModel(aiRes.settings.model);
     } catch (err) {
       onNotify(err instanceof ApiError ? err.message : 'Could not load admin dashboard.');
     } finally {
@@ -231,6 +274,32 @@ export function AdminView({
       cleanup();
     };
   }, [pendingDbFile]);
+
+  useEffect(() => {
+    const dialog = deleteQuoteDialogRef.current;
+    if (!dialog) return;
+    if (deletingQuote && !dialog.open) {
+      dialog.showModal();
+    } else if (!deletingQuote && dialog.open) {
+      void closeDialogAnimated(dialog);
+    }
+  }, [deletingQuote]);
+
+  useEffect(() => {
+    const dialog = deleteQuoteDialogRef.current;
+    if (!dialog) return;
+    const close = () => void closeDialogAnimated(dialog).then(() => setDeletingQuote(null));
+    const onCancel = (e: Event) => {
+      e.preventDefault();
+      close();
+    };
+    const cleanup = attachLightDismissFallback(dialog, close);
+    dialog.addEventListener('cancel', onCancel);
+    return () => {
+      dialog.removeEventListener('cancel', onCancel);
+      cleanup();
+    };
+  }, [deletingQuote]);
 
   const buildInviteUrl = (token: string) => `${window.location.origin}/?invite=${encodeURIComponent(token)}`;
 
@@ -399,6 +468,149 @@ export function AdminView({
       });
     } finally {
       setRestoringDb(false);
+    }
+  };
+
+  const handleSaveAiSettings = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingAi(true);
+    try {
+      const res = await api.updateAdminAiSettings({
+        provider: aiProvider,
+        model: aiModel.trim(),
+        apiKey: aiApiKeyDraft.trim() || undefined,
+      });
+      setAiSettings(res.settings);
+      setAiProvider(res.settings.provider);
+      setAiModel(res.settings.model);
+      setAiApiKeyDraft('');
+      setAiConfigured(Boolean(res.settings.effectiveProvider));
+      onRefreshWorkspace();
+      onNotify('AI quote explanation settings saved.');
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Failed to save AI settings.');
+    } finally {
+      setSavingAi(false);
+    }
+  };
+
+  const handleClearAiKey = async () => {
+    setSavingAi(true);
+    try {
+      const res = await api.updateAdminAiSettings({ clearApiKey: true });
+      setAiSettings(res.settings);
+      setAiConfigured(Boolean(res.settings.effectiveProvider));
+      onRefreshWorkspace();
+      onNotify('Saved API key removed.');
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Could not remove API key.');
+    } finally {
+      setSavingAi(false);
+    }
+  };
+
+  const resetQuoteForm = () => {
+    setEditingQuote(null);
+    setQuoteText('');
+    setQuoteAuthor('');
+    setQuoteMeaning('');
+    setQuoteActive(true);
+    setGenerateAiOnSave(false);
+  };
+
+  const startEditQuote = (q: Quote) => {
+    setEditingQuote(q);
+    setQuoteText(q.text);
+    setQuoteAuthor(q.author);
+    setQuoteMeaning(q.meaning);
+    setQuoteActive(q.isActive);
+    setGenerateAiOnSave(false);
+  };
+
+  const handleQuoteSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = quoteText.trim();
+    if (trimmed.length < 3) {
+      onNotify('Quote text must be at least 3 characters.');
+      return;
+    }
+    setSavingQuote(true);
+    try {
+      if (editingQuote) {
+        await api.updateAdminQuote(editingQuote.id, {
+          text: trimmed,
+          author: quoteAuthor.trim(),
+          meaning: quoteMeaning.trim(),
+          isActive: quoteActive,
+        });
+        onNotify('Quote updated.');
+      } else {
+        const res = await api.createAdminQuote({
+          text: trimmed,
+          author: quoteAuthor.trim(),
+          meaning: quoteMeaning.trim(),
+          isActive: quoteActive,
+          generateAiMeaning: generateAiOnSave && !quoteMeaning.trim(),
+        });
+        onNotify(
+          res.aiWarning
+            ? `Quote added (AI meaning skipped: ${res.aiWarning}).`
+            : 'Motivational quote added.',
+        );
+      }
+      resetQuoteForm();
+      await loadAdminData();
+      onRefreshWorkspace();
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Could not save quote.');
+    } finally {
+      setSavingQuote(false);
+    }
+  };
+
+  const handleGenerateMeaningForQuote = async (q: Quote) => {
+    setGeneratingQuoteId(q.id);
+    try {
+      const res = await api.generateAdminQuoteMeaning(q.id);
+      setQuotes((prev) => prev.map((item) => (item.id === q.id ? res.quote : item)));
+      if (editingQuote?.id === q.id) {
+        setQuoteMeaning(res.quote.meaning);
+      }
+      onRefreshWorkspace();
+      onNotify('Generated and saved AI explanation.');
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Could not generate AI explanation.');
+    } finally {
+      setGeneratingQuoteId(null);
+    }
+  };
+
+  const handleToggleQuoteActive = async (q: Quote) => {
+    try {
+      const res = await api.updateAdminQuote(q.id, { isActive: !q.isActive });
+      setQuotes((prev) => prev.map((item) => (item.id === q.id ? res.quote : item)));
+      onRefreshWorkspace();
+      onNotify(res.quote.isActive ? 'Quote activated.' : 'Quote paused.');
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Could not update quote status.');
+    }
+  };
+
+  const confirmDeleteQuote = async () => {
+    if (!deletingQuote) return;
+    setDeletingQuoteBusy(true);
+    try {
+      await api.deleteAdminQuote(deletingQuote.id);
+      await closeDialogAnimated(deleteQuoteDialogRef.current);
+      if (editingQuote?.id === deletingQuote.id) resetQuoteForm();
+      setDeletingQuote(null);
+      await loadAdminData();
+      onRefreshWorkspace();
+      onNotify('Quote deleted.');
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Could not delete quote.');
+    } finally {
+      setDeletingQuoteBusy(false);
     }
   };
 
@@ -622,6 +834,311 @@ export function AdminView({
               </div>
             ) : null}
           </form>
+        </div>
+
+        {/* AI Settings & Motivational Quotes Manager */}
+        <div className="settings-grid">
+          <form className="card settings-card" onSubmit={handleSaveAiSettings}>
+            <h2 style={{ margin: 0, fontSize: '1.125rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <Bot size={19} aria-hidden="true" />
+              <span>AI Provider for Quote Meanings</span>
+            </h2>
+            <p className="field-hint" style={{ margin: 0 }}>
+              Optionally add an OpenAI, Google Gemini, or Anthropic Claude API key so users and admins can generate explanations for quotes on demand. Leave blank if you only want manual quote descriptions.
+            </p>
+
+            <div className="field">
+              <label htmlFor="ai-provider-select">AI Provider</label>
+              <select
+                id="ai-provider-select"
+                className="select"
+                value={aiProvider}
+                onChange={(e) => setAiProvider(e.target.value as AiProvider | '')}
+              >
+                <option value="">None (Manual meanings only)</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="openai">OpenAI</option>
+                <option value="claude">Anthropic Claude</option>
+              </select>
+            </div>
+
+            <div className="field">
+              <label htmlFor="ai-model-input">Model Override (Optional)</label>
+              <input
+                id="ai-model-input"
+                type="text"
+                className="input"
+                placeholder={
+                  aiProvider === 'openai'
+                    ? 'Default: gpt-4o-mini'
+                    : aiProvider === 'claude'
+                      ? 'Default: claude-3-5-haiku-latest'
+                      : 'Default: gemini-3.8-flash'
+                }
+                maxLength={100}
+                value={aiModel}
+                onChange={(e) => setAiModel(e.target.value)}
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="ai-key-input">API Key</label>
+              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <input
+                  id="ai-key-input"
+                  type={showAiKey ? 'text' : 'password'}
+                  className="input"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={
+                    aiSettings?.hasApiKey
+                      ? `Saved (${aiSettings.apiKeyHint}) — enter new key to replace`
+                      : 'Paste Gemini, OpenAI, or Claude API key'
+                  }
+                  value={aiApiKeyDraft}
+                  onChange={(e) => setAiApiKeyDraft(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-icon"
+                  aria-label={showAiKey ? 'Hide API key' : 'Show API key'}
+                  onClick={() => setShowAiKey((prev) => !prev)}
+                >
+                  {showAiKey ? <EyeOff size={17} aria-hidden="true" /> : <Eye size={17} aria-hidden="true" />}
+                </button>
+              </div>
+              {aiSettings?.hasApiKey ? (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <span className="field-hint">
+                    Active key stored ({aiSettings.apiKeyHint})
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={savingAi || !syncStatus.online}
+                    onClick={() => void handleClearAiKey()}
+                  >
+                    Remove Saved Key
+                  </button>
+                </div>
+              ) : aiSettings && aiSettings.envFallbackProviders.length > 0 ? (
+                <span className="field-hint">
+                  Environment key detected for: {aiSettings.envFallbackProviders.join(', ')}.
+                </span>
+              ) : null}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <span className={`badge ${aiConfigured ? 'badge-success' : 'badge-neutral'}`}>
+                {aiConfigured
+                  ? `AI Ready (${aiSettings?.effectiveProvider ?? 'configured'})`
+                  : 'Manual Mode'}
+              </span>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={savingAi || !syncStatus.online}
+              >
+                <span>{savingAi ? 'Saving…' : 'Save AI Settings'}</span>
+              </button>
+            </div>
+          </form>
+
+          <form className="card settings-card" onSubmit={handleQuoteSubmit}>
+            <h2 style={{ margin: 0, fontSize: '1.125rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <QuoteIcon size={19} aria-hidden="true" />
+              <span>{editingQuote ? 'Edit Motivational Quote' : 'Add Motivational Quote'}</span>
+            </h2>
+            <p className="field-hint" style={{ margin: 0 }}>
+              Quotes are shown randomly to users each time they open the app. You can write a custom explanation below or generate one with AI.
+            </p>
+
+            <div className="field">
+              <label htmlFor="quote-text-input">Quote Text</label>
+              <textarea
+                id="quote-text-input"
+                className="textarea"
+                style={{ minBlockSize: 78 }}
+                placeholder="e.g., Action is the foundational key to all success."
+                maxLength={500}
+                required
+                value={quoteText}
+                onChange={(e) => setQuoteText(e.target.value)}
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="quote-author-input">Author (Optional)</label>
+              <input
+                id="quote-author-input"
+                type="text"
+                className="input"
+                placeholder="e.g., Pablo Picasso"
+                maxLength={120}
+                value={quoteAuthor}
+                onChange={(e) => setQuoteAuthor(e.target.value)}
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="quote-meaning-input">Meaning / Explanation (Optional)</label>
+              <textarea
+                id="quote-meaning-input"
+                className="textarea"
+                style={{ minBlockSize: 82 }}
+                placeholder="Explain what this quote means and how it encourages finishing today's tasks…"
+                maxLength={4000}
+                value={quoteMeaning}
+                onChange={(e) => setQuoteMeaning(e.target.value)}
+              />
+            </div>
+
+            <label className="checkbox-inline" style={{ minBlockSize: 36 }}>
+              <input
+                type="checkbox"
+                checked={quoteActive}
+                onChange={(e) => setQuoteActive(e.target.checked)}
+              />
+              <span>Active (eligible for random daily display)</span>
+            </label>
+
+            {!editingQuote ? (
+              <label className="checkbox-inline" style={{ minBlockSize: 36 }}>
+                <input
+                  type="checkbox"
+                  checked={generateAiOnSave}
+                  disabled={!aiConfigured || quoteMeaning.trim().length > 0}
+                  onChange={(e) => setGenerateAiOnSave(e.target.checked)}
+                />
+                <span>
+                  Auto-generate AI meaning if explanation is blank
+                  {!aiConfigured ? ' (configure AI key first)' : ''}
+                </span>
+              </label>
+            ) : null}
+
+            <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={savingQuote || !syncStatus.online || quoteText.trim().length < 3}
+              >
+                <Plus size={16} aria-hidden="true" />
+                <span>{savingQuote ? 'Saving…' : editingQuote ? 'Save Quote' : 'Add Quote'}</span>
+              </button>
+              {editingQuote ? (
+                <button type="button" className="btn btn-secondary" onClick={resetQuoteForm}>
+                  Cancel Edit
+                </button>
+              ) : null}
+            </div>
+          </form>
+        </div>
+
+        {/* Quotes Library */}
+        <div className="card" style={{ padding: '1.25rem', display: 'flex', flexDirection: 'column', gap: '0.875rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <h2 style={{ margin: 0, fontSize: '1.125rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <QuoteIcon size={19} aria-hidden="true" />
+              <span>Motivational Quotes Library ({quotes.length})</span>
+            </h2>
+            <span className="field-hint">
+              {quotes.filter((q) => q.isActive).length} active
+            </span>
+          </div>
+
+          {quotes.length === 0 ? (
+            <p className="field-hint" style={{ margin: 0 }}>
+              No quotes yet. Add your first motivational quote above.
+            </p>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.625rem' }}>
+              {quotes.map((q) => (
+                <div key={q.id} className="invite-box">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.75rem', flexWrap: 'wrap' }}>
+                    <div style={{ minInlineSize: 0, flex: '1 1 18rem' }}>
+                      <p style={{ margin: 0, fontWeight: 600 }}>
+                        &ldquo;{q.text}&rdquo;
+                      </p>
+                      {q.author ? (
+                        <p className="field-hint" style={{ marginTop: '0.2rem' }}>
+                          — {q.author}
+                        </p>
+                      ) : null}
+                      {q.meaning ? (
+                        <p style={{ margin: '0.45rem 0 0', fontSize: '0.875rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                          {q.meaning}
+                        </p>
+                      ) : (
+                        <p className="field-hint" style={{ marginTop: '0.35rem' }}>
+                          No meaning added yet.
+                        </p>
+                      )}
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '0.5rem' }}>
+                      <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                        <span className={`badge ${q.isActive ? 'badge-success' : 'badge-neutral'}`}>
+                          {q.isActive ? 'Active' : 'Paused'}
+                        </span>
+                        <span className="badge badge-neutral">
+                          {q.meaningSource === 'ai'
+                            ? 'AI Meaning'
+                            : q.meaningSource === 'manual'
+                              ? 'Manual Meaning'
+                              : 'No Meaning'}
+                        </span>
+                      </div>
+
+                      <div className="admin-actions-row">
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => startEditQuote(q)}
+                        >
+                          <Edit3 size={14} aria-hidden="true" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={!syncStatus.online || !aiConfigured || generatingQuoteId === q.id}
+                          title={!aiConfigured ? 'Configure an AI provider & key first' : 'Generate explanation using AI'}
+                          onClick={() => void handleGenerateMeaningForQuote(q)}
+                        >
+                          <Sparkles size={14} aria-hidden="true" />
+                          <span>
+                            {generatingQuoteId === q.id
+                              ? 'Generating…'
+                              : q.meaning
+                                ? 'Regenerate AI'
+                                : 'AI Meaning'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          disabled={!syncStatus.online}
+                          onClick={() => void handleToggleQuoteActive(q)}
+                        >
+                          {q.isActive ? 'Pause' : 'Activate'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-icon"
+                          aria-label={`Delete quote "${q.text.slice(0, 32)}"`}
+                          disabled={!syncStatus.online}
+                          onClick={() => setDeletingQuote(q)}
+                        >
+                          <Trash2 size={15} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Users Management Table */}
@@ -972,6 +1489,43 @@ export function AdminView({
           </button>
           <button type="button" className="btn btn-danger" disabled={restoringDb} onClick={() => void confirmRestoreDb()}>
             {restoringDb ? 'Restoring…' : 'Restore Database'}
+          </button>
+        </div>
+      </dialog>
+      {/* Delete Quote Dialog */}
+      <dialog ref={deleteQuoteDialogRef} aria-labelledby={deleteQuoteTitleId} closedby="any">
+        <div className="dialog-header">
+          <h1 id={deleteQuoteTitleId} className="dialog-title">
+            Delete motivational quote?
+          </h1>
+        </div>
+        <div className="dialog-body">
+          <p style={{ margin: 0 }}>
+            {deletingQuote
+              ? `Remove "${deletingQuote.text}" from the quotes library? This cannot be undone.`
+              : ''}
+          </p>
+        </div>
+        <div className="dialog-footer">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            autoFocus
+            onClick={() =>
+              void closeDialogAnimated(deleteQuoteDialogRef.current).then(() =>
+                setDeletingQuote(null),
+              )
+            }
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={deletingQuoteBusy}
+            onClick={() => void confirmDeleteQuote()}
+          >
+            {deletingQuoteBusy ? 'Deleting…' : 'Delete Quote'}
           </button>
         </div>
       </dialog>

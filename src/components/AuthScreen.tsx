@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { Camera, CheckSquare, Eye, EyeOff, Lock, Shield, ShieldCheck, UserPlus, WifiOff } from 'lucide-react';
+import { Camera, CheckSquare, Download, Eye, EyeOff, Lock, Shield, ShieldCheck, Smartphone, UserPlus, WifiOff } from 'lucide-react';
 import { api, ApiError } from '../api';
 import { useSyncStatus } from '../offline/sync';
 import type { UserAccount } from '../types';
 import { prepareImageForUpload } from '../utils/image';
+import { usePwaInstall } from '../utils/pwaInstall';
 import { initAccessibleValidation } from '../utils/validation';
 
 interface AuthScreenProps {
@@ -18,6 +19,7 @@ export function AuthScreen({ hasSuperAdmin, userCount, onAuthenticated }: AuthSc
   const containerRef = useRef<HTMLElement>(null);
   const avatarFileRef = useRef<HTMLInputElement>(null);
   const syncStatus = useSyncStatus();
+  const pwa = usePwaInstall();
 
   const initialInvite =
     typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('invite') || '' : '';
@@ -447,6 +449,26 @@ export function AuthScreen({ hasSuperAdmin, userCount, onAuthenticated }: AuthSc
                   : 'Sign In'}
           </button>
         </form>
+
+        {!pwa.standalone && pwa.canInstallPrompt ? (
+          <div style={{ marginTop: '0.875rem', display: 'grid' }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void pwa.triggerInstall()}
+            >
+              <Download size={16} aria-hidden="true" />
+              <span>Save MyTasks App to Device</span>
+            </button>
+          </div>
+        ) : !pwa.standalone && pwa.isIos ? (
+          <p className="field-hint" style={{ marginTop: '0.875rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+            <Smartphone size={15} aria-hidden="true" style={{ flexShrink: 0 }} />
+            <span>
+              iPhone/iPad: tap <strong>Share → Add to Home Screen</strong> to install as an app.
+            </span>
+          </p>
+        ) : null}
       </section>
     </main>
   );

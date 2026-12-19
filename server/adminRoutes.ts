@@ -12,6 +12,15 @@ import {
 } from './auth.js';
 import { createSqliteBinaryBackup, restoreSqliteDatabaseFromBuffer } from './backup.js';
 import { createSqliteImageStorage, type ImageStorage } from './imageStorage.js';
+import {
+  AiNotConfiguredError,
+  AiProviderError,
+  generateQuoteExplanation,
+  getPublicAiSettings,
+  isAiConfigured,
+  updateAiSettings,
+} from './ai.js';
+import { getQuoteById, listQuotes, serializeQuote } from './quotes.js';
 
 export type AdminRouteVariables = {
   userId: number;
@@ -422,5 +431,163 @@ export function registerAdminRoutes(
         400,
       );
     }
+  });
+
+  // --- AI Provider Settings (for Quote Explanations) ---
+  app.get('/api/admin/ai-settings', (c) => {
+    const db = getBox().db;
+    return c.json({ settings: getPublicAiSettings(db) });
+  });
+
+  app.put('/api/admin/ai-settings', async (c) => {
+    const db = getBox().db;
+    let body: { provider?: unknown; model?: unknown; apiKey?: unknown; clearApiKey?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON request body.' }, 400);
+    }
+
+    const settings = updateAiSettings(db, body);
+    return c.json({ settings });
+  });
+
+  // --- Motivational Quotes Management ---
+  app.get('/api/admin/quotes', (c) => {
+    const db = getBox().db;
+    return c.json({
+      quotes: listQuotes(db, { activeOnly: false }),
+      aiConfigured: isAiConfigured(db),
+    });
+  });
+
+  app.post('/api/admin/quotes', async (c) => {
+    const db = getBox().db;
+    const adminId = c.get('userId');
+    let body: {
+      text?: unknown;
+      author?: unknown;
+      meaning?: unknown;
+      isActive?: unknown;
+      generateAiMeaning?: unknown;
+    };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON request body.' }, 400);
+    }
+
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+    if (text.length < 3 || text.length > 500) {
+      return c.json({ error: 'Quote text must be between 3 and 500 characters.' }, 400);
+    }
+
+    const author = typeof body.author === 'string' ? body.author.trim().slice(0, 120) : '';
+    let meaning = typeof body.meaning === 'string' ? body.meaning.trim().slice(0, 4000) : '';
+    let meaningSource: 'none' | 'manual' | 'ai' = meaning ? 'manual' : 'none';
+    const isActive = body.isActive === false ? 0 : 1;
+
+    let aiWarning: string | null = null;
+    if (!meaning && body.generateAiMeaning === true) {
+      try {
+        meaning = (await generateQuoteExplanation(db, text, author)).slice(0, 4000);
+        meaningSource = meaning ? 'ai' : 'none';
+      } catch (err) {
+        aiWarning = err instanceof Error ? err.message : 'Could not generate AI meaning.';
+      }
+    }
+
+    const id = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO quotes (id, text, author, meaning, meaning_source, is_active, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(id, text, author, meaning, meaningSource, isActive, adminId, nowIso, nowIso);
+
+    const created = getQuoteById(db, id)!;
+    return c.json({ quote: serializeQuote(created), aiWarning }, 201);
+  });
+
+  app.patch('/api/admin/quotes/:id', async (c) => {
+    const db = getBox().db;
+    const id = c.req.param('id');
+    const existing = getQuoteById(db, id);
+    if (!existing) {
+      return c.json({ error: 'Quote not found.' }, 404);
+    }
+
+    let body: { text?: unknown; author?: unknown; meaning?: unknown; isActive?: unknown };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON request body.' }, 400);
+    }
+
+    const text = typeof body.text === 'string' ? body.text.trim() : existing.text;
+    if (text.length < 3 || text.length > 500) {
+      return c.json({ error: 'Quote text must be between 3 and 500 characters.' }, 400);
+    }
+
+    const author =
+      typeof body.author === 'string' ? body.author.trim().slice(0, 120) : existing.author;
+
+    let meaning = existing.meaning;
+    let meaningSource = existing.meaning_source;
+    if (typeof body.meaning === 'string') {
+      meaning = body.meaning.trim().slice(0, 4000);
+      meaningSource = meaning ? (meaning !== existing.meaning ? 'manual' : existing.meaning_source) : 'none';
+    }
+
+    const isActive =
+      typeof body.isActive === 'boolean' ? (body.isActive ? 1 : 0) : existing.is_active;
+
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      `UPDATE quotes
+       SET text = ?, author = ?, meaning = ?, meaning_source = ?, is_active = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(text, author, meaning, meaningSource, isActive, nowIso, id);
+
+    return c.json({ quote: serializeQuote(getQuoteById(db, id)!) });
+  });
+
+  app.post('/api/admin/quotes/:id/generate-meaning', async (c) => {
+    const db = getBox().db;
+    const id = c.req.param('id');
+    const existing = getQuoteById(db, id);
+    if (!existing) {
+      return c.json({ error: 'Quote not found.' }, 404);
+    }
+
+    try {
+      const meaning = (await generateQuoteExplanation(db, existing.text, existing.author)).slice(0, 4000);
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        `UPDATE quotes SET meaning = ?, meaning_source = 'ai', updated_at = ? WHERE id = ?`,
+      ).run(meaning, nowIso, id);
+      return c.json({ quote: serializeQuote(getQuoteById(db, id)!) });
+    } catch (err) {
+      if (err instanceof AiNotConfiguredError) {
+        return c.json({ error: err.message, code: 'AI_NOT_CONFIGURED' }, 503);
+      }
+      if (err instanceof AiProviderError) {
+        return c.json({ error: err.message }, 502);
+      }
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Failed to generate AI quote explanation.' },
+        502,
+      );
+    }
+  });
+
+  app.delete('/api/admin/quotes/:id', (c) => {
+    const db = getBox().db;
+    const id = c.req.param('id');
+    const existing = getQuoteById(db, id);
+    if (!existing) {
+      return c.json({ error: 'Quote not found.' }, 404);
+    }
+    db.prepare('DELETE FROM quotes WHERE id = ?').run(id);
+    return c.json({ ok: true });
   });
 }

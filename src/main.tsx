@@ -3,6 +3,9 @@ import { createRoot } from 'react-dom/client';
 import './styles/tokens.css';
 import './styles/base.css';
 import './styles/app.css';
+import { initPwaInstallTracking } from './utils/pwaInstall';
+
+initPwaInstallTracking();
 
 async function bootstrap() {
   if (typeof (globalThis as unknown as { Temporal?: unknown }).Temporal === 'undefined') {

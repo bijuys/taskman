@@ -85,6 +85,18 @@ export interface DbTask {
   updated_at: string;
 }
 
+export interface DbQuote {
+  id: string;
+  text: string;
+  author: string;
+  meaning: string;
+  meaning_source: 'none' | 'manual' | 'ai';
+  is_active: number;
+  created_by: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export function resolveDatabasePath(dbPath?: string): string {
   const explicit = dbPath?.trim();
   const envVal = process.env.MYTASKS_DB_PATH?.trim();
@@ -251,6 +263,24 @@ export function createDatabase(dbPath?: string): DatabaseSync {
 
     CREATE INDEX IF NOT EXISTS idx_tasks_user_category
       ON tasks(user_id, category_id);
+
+    CREATE TABLE IF NOT EXISTS quotes (
+      id TEXT PRIMARY KEY,
+      text TEXT NOT NULL,
+      author TEXT NOT NULL DEFAULT '',
+      meaning TEXT NOT NULL DEFAULT '',
+      meaning_source TEXT NOT NULL DEFAULT 'none' CHECK (meaning_source IN ('none', 'manual', 'ai')),
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS app_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   // Migrate legacy single-user `users` table (retaining existing users as `role = 'user'`)
@@ -354,6 +384,8 @@ export function createDatabase(dbPath?: string): DatabaseSync {
       AND EXISTS (SELECT 1 FROM categories c WHERE c.user_id = projects.user_id);
   `);
 
+  seedDefaultQuotes(db);
+
   return db;
 }
 
@@ -381,4 +413,92 @@ export function seedDefaultCategories(db: DatabaseSync, userId: number): void {
   for (const item of defaults) {
     stmt.run(crypto.randomUUID(), userId, item.name, item.color, item.icon, item.sortOrder, now);
   }
+}
+
+const DEFAULT_STARTER_QUOTES: Array<{ text: string; author: string; meaning: string }> = [
+  {
+    text: 'Action is the foundational key to all success.',
+    author: 'Pablo Picasso',
+    meaning:
+      'Plans and intentions only turn into real progress when you take concrete action. Pick the smallest next step on today’s list and start moving.',
+  },
+  {
+    text: 'You do not rise to the level of your goals. You fall to the level of your systems.',
+    author: 'James Clear',
+    meaning:
+      'Big ambitions are easy to set, but consistent daily execution comes from reliable routines and clear task lists. Trust your daily system and finish one block at a time.',
+  },
+  {
+    text: 'The secret of getting ahead is getting started.',
+    author: 'Mark Twain',
+    meaning:
+      'Most procrastination disappears once you break inertia. Commit just five focused minutes to your top priority and momentum will carry you forward.',
+  },
+  {
+    text: 'Amateurs sit and wait for inspiration, the rest of us just get up and go to work.',
+    author: 'Stephen King',
+    meaning:
+      'Motivation often follows action rather than preceding it. Show up for your scheduled work even when you do not feel inspired yet.',
+  },
+  {
+    text: 'Well done is better than well said.',
+    author: 'Benjamin Franklin',
+    meaning:
+      'Completed tasks speak louder than detailed plans. Focus on shipping finished outcomes today rather than over-polishing intentions.',
+  },
+  {
+    text: 'Do the hard jobs first. The easy jobs will take care of themselves.',
+    author: 'Dale Carnegie',
+    meaning:
+      'Tackling your highest-friction or urgent task early frees up mental energy and makes the rest of your day feel noticeably lighter.',
+  },
+  {
+    text: 'Waste no more time arguing about what a good person should be. Be one.',
+    author: 'Marcus Aurelius',
+    meaning:
+      'Stop overthinking what your ideal productive day looks like and embody it through what you check off next.',
+  },
+  {
+    text: 'A year from now you may wish you had started today.',
+    author: 'Karen Lamb',
+    meaning:
+      'Small efforts compound quietly over time. Crossing off today’s tasks builds the future results you will be grateful for later.',
+  },
+  {
+    text: 'Small deeds done are better than great deeds planned.',
+    author: 'Peter Marshall',
+    meaning:
+      'A modest completed task beats an ambitious backlog item that keeps rolling over. Aim for steady, finished wins today.',
+  },
+  {
+    text: 'Focus on being productive instead of busy.',
+    author: 'Tim Ferriss',
+    meaning:
+      'Being busy fills hours; being productive moves the needle on what matters most. Check your priorities before diving into low-impact errands.',
+  },
+];
+
+export function seedDefaultQuotes(db: DatabaseSync): void {
+  const seededRow = db
+    .prepare("SELECT value FROM app_settings WHERE key = 'quotes_seeded'")
+    .get() as { value: string } | undefined;
+  if (seededRow?.value === '1') return;
+
+  const existingCount = (db.prepare('SELECT COUNT(*) AS cnt FROM quotes').get() as { cnt: number }).cnt;
+  const nowIso = new Date().toISOString();
+
+  if (existingCount === 0) {
+    const insertStmt = db.prepare(
+      `INSERT INTO quotes (id, text, author, meaning, meaning_source, is_active, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'manual', 1, NULL, ?, ?)`,
+    );
+    for (const q of DEFAULT_STARTER_QUOTES) {
+      insertStmt.run(crypto.randomUUID(), q.text, q.author, q.meaning, nowIso, nowIso);
+    }
+  }
+
+  db.prepare(
+    `INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+     VALUES ('quotes_seeded', '1', ?)`,
+  ).run(nowIso);
 }

@@ -921,3 +921,174 @@ test('resolveDatabasePath handles blank env vars and directory paths safely', ()
     }
   }
 });
+
+test('Starter quotes seeding, Super Admin quotes CRUD, AI settings masking, and AI explanation providers', async () => {
+  const client = createTestClient();
+
+  await client.req('/api/auth/setup', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@mytasks.app', password: 'AdminPassword!1' }),
+  });
+
+  // 1. Starter quotes are seeded automatically
+  const listRes = await client.req('/api/quotes');
+  assert.equal(listRes.status, 200);
+  assert.ok(listRes.json.quotes.length >= 10);
+  assert.equal(listRes.json.aiConfigured, false);
+
+  const firstRandom = await client.req('/api/quotes/random');
+  assert.equal(firstRandom.status, 200);
+  assert.ok(firstRandom.json.quote);
+  const excludedId = firstRandom.json.quote.id;
+
+  const secondRandom = await client.req(`/api/quotes/random?excludeId=${encodeURIComponent(excludedId)}`);
+  assert.equal(secondRandom.status, 200);
+  assert.notEqual(secondRandom.json.quote.id, excludedId);
+
+  // Sync snapshot includes active quotes
+  const snapshotRes = await client.req('/api/sync/snapshot');
+  assert.equal(snapshotRes.status, 200);
+  assert.ok(Array.isArray(snapshotRes.json.quotes));
+  assert.ok(snapshotRes.json.quotes.length >= 10);
+
+  // 2. Super Admin can add quote without meaning and edit it
+  const createQuoteRes = await client.req('/api/admin/quotes', {
+    method: 'POST',
+    body: JSON.stringify({
+      text: 'Discipline is choosing between what you want now and what you want most.',
+      author: 'Abraham Lincoln',
+      meaning: '',
+    }),
+  });
+  assert.equal(createQuoteRes.status, 201);
+  const customQuoteId = createQuoteRes.json.quote.id;
+  assert.equal(createQuoteRes.json.quote.meaning, '');
+  assert.equal(createQuoteRes.json.quote.meaningSource, 'none');
+
+  // Calling explain without AI configured returns 503 AI_NOT_CONFIGURED
+  const noAiExplain = await client.req(`/api/quotes/${customQuoteId}/explain`, { method: 'POST' });
+  assert.equal(noAiExplain.status, 503);
+  assert.equal(noAiExplain.json.code, 'AI_NOT_CONFIGURED');
+
+  // 3. Super Admin configures AI provider key; API key is masked on read
+  const setAiRes = await client.req('/api/admin/ai-settings', {
+    method: 'PUT',
+    body: JSON.stringify({
+      provider: 'gemini',
+      model: 'gemini-3.8-flash',
+      apiKey: 'secret-gemini-key-9876',
+    }),
+  });
+  assert.equal(setAiRes.status, 200);
+  assert.equal(setAiRes.json.settings.provider, 'gemini');
+  assert.equal(setAiRes.json.settings.hasApiKey, true);
+  assert.equal(setAiRes.json.settings.apiKeyHint, '••••9876');
+  assert.equal(JSON.stringify(setAiRes.json).includes('secret-gemini-key-9876'), false);
+
+  const getAiRes = await client.req('/api/admin/ai-settings');
+  assert.equal(getAiRes.status, 200);
+  assert.equal(getAiRes.json.settings.effectiveProvider, 'gemini');
+  assert.equal(JSON.stringify(getAiRes.json).includes('secret-gemini-key-9876'), false);
+
+  // 4. Mock fetch for Gemini, OpenAI, and Claude explanation calls
+  const origFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      const target = String(url);
+      if (target.includes('generativelanguage.googleapis.com')) {
+        return new Response(
+          JSON.stringify({
+            steps: [
+              {
+                type: 'model_output',
+                content: [{ type: 'text', text: 'Gemini insight: Focus on long-term priorities over short-term distractions.' }],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (target.includes('api.openai.com')) {
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'OpenAI insight: Take one disciplined step on your top task today.' } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (target.includes('api.anthropic.com')) {
+        return new Response(
+          JSON.stringify({
+            content: [{ type: 'text', text: 'Claude insight: Consistent daily execution builds lasting momentum.' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${target}`);
+    };
+
+    // User triggers explain -> calls Gemini & caches in SQLite
+    const explained = await client.req(`/api/quotes/${customQuoteId}/explain`, { method: 'POST' });
+    assert.equal(explained.status, 200);
+    assert.equal(explained.json.cached, false);
+    assert.equal(explained.json.quote.meaningSource, 'ai');
+    assert.match(explained.json.quote.meaning, /Gemini insight/);
+
+    // Subsequent explain returns cached explanation
+    const cachedExplain = await client.req(`/api/quotes/${customQuoteId}/explain`, { method: 'POST' });
+    assert.equal(cachedExplain.status, 200);
+    assert.equal(cachedExplain.json.cached, true);
+
+    // Switch to OpenAI and regenerate via admin endpoint
+    await client.req('/api/admin/ai-settings', {
+      method: 'PUT',
+      body: JSON.stringify({ provider: 'openai', model: '', apiKey: 'sk-openai-1234' }),
+    });
+    const openAiRegen = await client.req(`/api/admin/quotes/${customQuoteId}/generate-meaning`, {
+      method: 'POST',
+    });
+    assert.equal(openAiRegen.status, 200);
+    assert.match(openAiRegen.json.quote.meaning, /OpenAI insight/);
+
+    // Switch to Claude and regenerate via admin endpoint
+    await client.req('/api/admin/ai-settings', {
+      method: 'PUT',
+      body: JSON.stringify({ provider: 'claude', model: '', apiKey: 'sk-ant-5678' }),
+    });
+    const claudeRegen = await client.req(`/api/admin/quotes/${customQuoteId}/generate-meaning`, {
+      method: 'POST',
+    });
+    assert.equal(claudeRegen.status, 200);
+    assert.match(claudeRegen.json.quote.meaning, /Claude insight/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 5. Standard user cannot access /api/admin/quotes or /api/admin/ai-settings
+  const adminCookie = client.getCookie();
+  const invRes = await client.req('/api/admin/invites', {
+    method: 'POST',
+    body: JSON.stringify({ note: 'Member' }),
+  });
+  client.clearCookie();
+  await client.req('/api/auth/signup', {
+    method: 'POST',
+    body: JSON.stringify({
+      email: 'member-quotes@mytasks.app',
+      password: 'MemberPassword!1',
+      token: invRes.json.invite.token,
+    }),
+  });
+
+  const memberAdminQuotes = await client.req('/api/admin/quotes');
+  assert.equal(memberAdminQuotes.status, 403);
+  const memberAdminAi = await client.req('/api/admin/ai-settings');
+  assert.equal(memberAdminAi.status, 403);
+  const memberUserQuotes = await client.req('/api/quotes');
+  assert.equal(memberUserQuotes.status, 200);
+
+  // Clean up test quote as admin
+  client.setCookie(adminCookie);
+  const delQuote = await client.req(`/api/admin/quotes/${customQuoteId}`, { method: 'DELETE' });
+  assert.equal(delQuote.status, 200);
+});

@@ -24,12 +24,8 @@ import { api, ApiError } from '../api';
 import { clearSyncErrors, type SyncStatus } from '../offline/sync';
 import type { ThemePreference, UserAccount } from '../types';
 import { prepareImageForUpload } from '../utils/image';
+import { usePwaInstall } from '../utils/pwaInstall';
 import { UserAvatar } from './UserAvatar';
-
-interface BeforeInstallPromptEvent extends Event {
-  prompt(): Promise<void>;
-  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
-}
 
 interface SettingsViewProps {
   user: UserAccount;
@@ -43,12 +39,6 @@ interface SettingsViewProps {
   onLogout: () => void;
   onLoggedOutAll: () => void;
   onNotify: (msg: string) => void;
-}
-
-function isStandaloneMode(): boolean {
-  if (typeof window === 'undefined') return false;
-  const nav = navigator as Navigator & { standalone?: boolean };
-  return window.matchMedia('(display-mode: standalone)').matches || nav.standalone === true;
 }
 
 export function SettingsView({
@@ -102,43 +92,17 @@ export function SettingsView({
   );
 
   // PWA install state
-  const [standalone, setStandalone] = useState(() => isStandaloneMode());
-  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const pwa = usePwaInstall();
 
   useEffect(() => {
     setNewEmail(user.email);
     setDisplayName(user.displayName ?? '');
   }, [user.email, user.displayName]);
 
-  useEffect(() => {
-    const mq = window.matchMedia('(display-mode: standalone)');
-    const onDisplayChange = () => setStandalone(isStandaloneMode());
-    const onBeforeInstall = (e: Event) => {
-      e.preventDefault();
-      setInstallPrompt(e as BeforeInstallPromptEvent);
-    };
-    const onInstalled = () => {
-      setInstallPrompt(null);
-      setStandalone(true);
-      onNotify('MyTasks installed on this device.');
-    };
-
-    mq.addEventListener('change', onDisplayChange);
-    window.addEventListener('beforeinstallprompt', onBeforeInstall);
-    window.addEventListener('appinstalled', onInstalled);
-    return () => {
-      mq.removeEventListener('change', onDisplayChange);
-      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
-      window.removeEventListener('appinstalled', onInstalled);
-    };
-  }, [onNotify]);
-
   const handleInstallApp = async () => {
-    if (!installPrompt) return;
-    await installPrompt.prompt();
-    const result = await installPrompt.userChoice;
-    if (result.outcome === 'accepted') {
-      setInstallPrompt(null);
+    const outcome = await pwa.triggerInstall();
+    if (outcome === 'accepted') {
+      onNotify('MyTasks installed on this device.');
     }
   };
 
@@ -427,7 +391,7 @@ export function SettingsView({
               </span>
             </span>
             <span className="badge badge-neutral">
-              <span>{standalone ? 'Installed App' : 'Browser Mode'}</span>
+              <span>{pwa.standalone ? 'Installed App' : 'Browser Mode'}</span>
             </span>
           </div>
 
@@ -467,7 +431,7 @@ export function SettingsView({
               <span>{syncStatus.syncing ? 'Syncing…' : 'Sync Now'}</span>
             </button>
 
-            {installPrompt && !standalone ? (
+            {pwa.canInstallPrompt && !pwa.standalone ? (
               <button type="button" className="btn btn-secondary" onClick={() => void handleInstallApp()}>
                 <Download size={16} aria-hidden="true" />
                 <span>Install App on Device</span>
@@ -475,9 +439,21 @@ export function SettingsView({
             ) : null}
           </div>
 
-          {!standalone && !installPrompt ? (
+          {!pwa.standalone && !pwa.canInstallPrompt ? (
             <p className="field-hint" style={{ margin: 0 }}>
-              Install on mobile: on <strong>iPhone/iPad Safari</strong> tap <strong>Share → Add to Home Screen</strong>; on <strong>Android Chrome/Edge</strong> open the browser menu and tap <strong>Install app</strong>.
+              {!pwa.isSecureContext ? (
+                <>
+                  Mobile installation requires opening this app over <strong>HTTPS</strong>.
+                </>
+              ) : pwa.isIos ? (
+                <>
+                  To save on <strong>iPhone / iPad Safari</strong>: tap the <strong>Share</strong> icon, then tap <strong>Add to Home Screen → Add</strong>.
+                </>
+              ) : (
+                <>
+                  To save on <strong>Android Chrome / Edge</strong>: open the browser menu (<strong>⋮</strong>) and tap <strong>Add to home screen</strong> or <strong>Install app</strong>.
+                </>
+              )}
             </p>
           ) : null}
         </div>

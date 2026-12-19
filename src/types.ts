@@ -3,6 +3,28 @@ export type TaskStatus = 'pending' | 'completed' | 'rolled_over';
 export type AnalyticsPeriod = 'day' | 'week' | 'month' | 'year';
 export type ThemePreference = 'system' | 'light' | 'dark';
 export type UserRole = 'super_admin' | 'user';
+export type AiProvider = 'gemini' | 'openai' | 'claude';
+export type QuoteMeaningSource = 'none' | 'manual' | 'ai';
+
+export interface Quote {
+  id: string;
+  text: string;
+  author: string;
+  meaning: string;
+  meaningSource: QuoteMeaningSource;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminAiSettings {
+  provider: AiProvider | '';
+  model: string;
+  hasApiKey: boolean;
+  apiKeyHint: string | null;
+  effectiveProvider: AiProvider | null;
+  envFallbackProviders: AiProvider[];
+}
 
 export interface UserAccount {
   id: number;

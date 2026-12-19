@@ -33,6 +33,13 @@ import { computeAnalytics, type AnalyticsPeriod } from './analytics.js';
 import { importUserBackupJson } from './backup.js';
 import { registerAdminRoutes, type AdminRouteVariables } from './adminRoutes.js';
 import {
+  AiNotConfiguredError,
+  AiProviderError,
+  generateQuoteExplanation,
+  isAiConfigured,
+} from './ai.js';
+import { getQuoteById, listQuotes, pickRandomActiveQuote, serializeQuote } from './quotes.js';
+import {
   createSqliteImageStorage,
   type ImageRecordRow,
   type ImageStorage,
@@ -1843,6 +1850,58 @@ export function createApp(
     return c.json(report);
   });
 
+  // --- Motivational Quotes ---
+  app.get('/api/quotes', (c) => {
+    const db = box.db;
+    return c.json({
+      quotes: listQuotes(db, { activeOnly: true }),
+      aiConfigured: isAiConfigured(db),
+    });
+  });
+
+  app.get('/api/quotes/random', (c) => {
+    const db = box.db;
+    const excludeId = c.req.query('excludeId') ?? null;
+    const quote = pickRandomActiveQuote(db, excludeId);
+    return c.json({
+      quote,
+      aiConfigured: isAiConfigured(db),
+    });
+  });
+
+  app.post('/api/quotes/:id/explain', async (c) => {
+    const db = box.db;
+    const id = c.req.param('id');
+    const existing = getQuoteById(db, id);
+    if (!existing || (!existing.is_active && c.get('userRole') !== 'super_admin')) {
+      return c.json({ error: 'Quote not found.' }, 404);
+    }
+
+    if (existing.meaning.trim() !== '') {
+      return c.json({ quote: serializeQuote(existing), cached: true });
+    }
+
+    try {
+      const meaning = (await generateQuoteExplanation(db, existing.text, existing.author)).slice(0, 4000);
+      const nowIso = new Date().toISOString();
+      db.prepare(
+        `UPDATE quotes SET meaning = ?, meaning_source = 'ai', updated_at = ? WHERE id = ?`,
+      ).run(meaning, nowIso, id);
+      return c.json({ quote: serializeQuote(getQuoteById(db, id)!), cached: false });
+    } catch (err) {
+      if (err instanceof AiNotConfiguredError) {
+        return c.json({ error: err.message, code: 'AI_NOT_CONFIGURED' }, 503);
+      }
+      if (err instanceof AiProviderError) {
+        return c.json({ error: err.message }, 502);
+      }
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Failed to generate AI quote explanation.' },
+        502,
+      );
+    }
+  });
+
   // --- Full Offline Sync Snapshot ---
   app.get('/api/sync/snapshot', (c) => {
     const db = box.db;
@@ -1852,6 +1911,8 @@ export function createApp(
 
     const categories = listCategories(db, userId);
     const projects = listProjects(db, userId);
+    const quotes = listQuotes(db, { activeOnly: true });
+    const aiConfigured = isAiConfigured(db);
     const taskRows = db
       .prepare(
         `SELECT t.*,
@@ -1876,6 +1937,8 @@ export function createApp(
       categories,
       projects,
       tasks: taskRows.map(serializeTask),
+      quotes,
+      aiConfigured,
     });
   });
 

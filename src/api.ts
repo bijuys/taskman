@@ -1,7 +1,9 @@
 import type {
+  AdminAiSettings,
   AdminInvite,
   AdminOverview,
   AdminUser,
+  AiProvider,
   AnalyticsPeriod,
   AnalyticsReport,
   AuthStatus,
@@ -12,6 +14,7 @@ import type {
   InviteValidation,
   Priority,
   Project,
+  Quote,
   RestoreDbResult,
   Task,
   UserAccount,
@@ -26,6 +29,7 @@ import {
   getAllProjectsFromIdb,
   getAllTasksFromIdb,
   getCachedAnalyticsFromIdb,
+  getCachedQuotesFromIdb,
   getMeta,
   getOutboxOps,
   getTaskFromIdb,
@@ -35,7 +39,9 @@ import {
   putProjectInIdb,
   putTaskInIdb,
   putTasksInIdb,
+  setCachedQuotesInIdb,
   setMeta,
+  updateCachedQuoteInIdb,
   type CachedAuthRecord,
 } from './offline/db';
 import {
@@ -361,6 +367,119 @@ export const api = {
       method: 'POST',
       body: formData,
     });
+  },
+  getAdminAiSettings: () => {
+    requireOnline('load AI provider settings');
+    return request<{ settings: AdminAiSettings }>('/api/admin/ai-settings');
+  },
+  updateAdminAiSettings: (payload: {
+    provider?: AiProvider | '';
+    model?: string;
+    apiKey?: string;
+    clearApiKey?: boolean;
+  }) => {
+    requireOnline('update AI provider settings');
+    return request<{ settings: AdminAiSettings }>('/api/admin/ai-settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  getAdminQuotes: () => {
+    requireOnline('load quotes');
+    return request<{ quotes: Quote[]; aiConfigured: boolean }>('/api/admin/quotes');
+  },
+  createAdminQuote: (payload: {
+    text: string;
+    author?: string;
+    meaning?: string;
+    isActive?: boolean;
+    generateAiMeaning?: boolean;
+  }) => {
+    requireOnline('create quote');
+    return request<{ quote: Quote; aiWarning: string | null }>('/api/admin/quotes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  updateAdminQuote: (
+    id: string,
+    payload: { text?: string; author?: string; meaning?: string; isActive?: boolean },
+  ) => {
+    requireOnline('update quote');
+    return request<{ quote: Quote }>(`/api/admin/quotes/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+  generateAdminQuoteMeaning: (id: string) => {
+    requireOnline('generate AI quote meaning');
+    return request<{ quote: Quote }>(`/api/admin/quotes/${encodeURIComponent(id)}/generate-meaning`, {
+      method: 'POST',
+    });
+  },
+  deleteAdminQuote: (id: string) => {
+    requireOnline('delete quote');
+    return request<{ ok: boolean }>(`/api/admin/quotes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  // --- Motivational Quotes ---
+  getRandomQuote: async (
+    excludeId?: string | null,
+  ): Promise<{ quote: Quote | null; aiConfigured: boolean }> => {
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      try {
+        const query = excludeId ? `?excludeId=${encodeURIComponent(excludeId)}` : '';
+        const res = await request<{ quote: Quote | null; aiConfigured: boolean }>(
+          `/api/quotes/random${query}`,
+        );
+        if (res.quote) {
+          await updateCachedQuoteInIdb(res.quote);
+        }
+        await setMeta('aiConfigured', res.aiConfigured);
+        return res;
+      } catch (err) {
+        if (!isNetworkError(err)) throw err;
+      }
+    }
+
+    const [cached, aiConfigured] = await Promise.all([
+      getCachedQuotesFromIdb(),
+      getMeta<boolean>('aiConfigured'),
+    ]);
+    const active = cached.filter((q) => q.isActive);
+    if (active.length === 0) return { quote: null, aiConfigured: Boolean(aiConfigured) };
+    const pool = excludeId && active.length > 1 ? active.filter((q) => q.id !== excludeId) : active;
+    const picked = pool[Math.floor(Math.random() * pool.length)] ?? active[0] ?? null;
+    return { quote: picked, aiConfigured: Boolean(aiConfigured) };
+  },
+
+  getQuotes: async (): Promise<{ quotes: Quote[]; aiConfigured: boolean }> => {
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      try {
+        const res = await request<{ quotes: Quote[]; aiConfigured: boolean }>('/api/quotes');
+        await setCachedQuotesInIdb(res.quotes, res.aiConfigured);
+        return res;
+      } catch (err) {
+        if (!isNetworkError(err)) throw err;
+      }
+    }
+    const [quotes, aiConfigured] = await Promise.all([
+      getCachedQuotesFromIdb(),
+      getMeta<boolean>('aiConfigured'),
+    ]);
+    return { quotes: quotes.filter((q) => q.isActive), aiConfigured: Boolean(aiConfigured) };
+  },
+
+  explainQuote: async (id: string): Promise<{ quote: Quote; cached: boolean }> => {
+    requireOnline('generate an AI explanation');
+    const res = await request<{ quote: Quote; cached: boolean }>(
+      `/api/quotes/${encodeURIComponent(id)}/explain`,
+      { method: 'POST' },
+    );
+    await updateCachedQuoteInIdb(res.quote);
+    return res;
   },
 
   // --- Categories ---
