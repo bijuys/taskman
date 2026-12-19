@@ -103,6 +103,11 @@ export function AdminView({
   // DB backup/restore state
   const dbFileInputRef = useRef<HTMLInputElement>(null);
   const [backingUpDb, setBackingUpDb] = useState(false);
+  const [syncingS3Db, setSyncingS3Db] = useState(false);
+  const [confirmS3RestoreOpen, setConfirmS3RestoreOpen] = useState(false);
+  const [restoringS3Db, setRestoringS3Db] = useState(false);
+  const s3RestoreDialogRef = useRef<HTMLDialogElement>(null);
+  const s3RestoreTitleId = useId();
   const [pendingDbFile, setPendingDbFile] = useState<File | null>(null);
   const [restoringDb, setRestoringDb] = useState(false);
   const [restoreBanner, setRestoreBanner] = useState<{ type: 'success' | 'danger'; text: string } | null>(
@@ -301,6 +306,32 @@ export function AdminView({
     };
   }, [deletingQuote]);
 
+  useEffect(() => {
+    const dialog = s3RestoreDialogRef.current;
+    if (!dialog) return;
+    if (confirmS3RestoreOpen && !dialog.open) {
+      dialog.showModal();
+    } else if (!confirmS3RestoreOpen && dialog.open) {
+      void closeDialogAnimated(dialog);
+    }
+  }, [confirmS3RestoreOpen]);
+
+  useEffect(() => {
+    const dialog = s3RestoreDialogRef.current;
+    if (!dialog) return;
+    const close = () => void closeDialogAnimated(dialog).then(() => setConfirmS3RestoreOpen(false));
+    const onCancel = (e: Event) => {
+      e.preventDefault();
+      close();
+    };
+    const cleanup = attachLightDismissFallback(dialog, close);
+    dialog.addEventListener('cancel', onCancel);
+    return () => {
+      dialog.removeEventListener('cancel', onCancel);
+      cleanup();
+    };
+  }, [confirmS3RestoreOpen]);
+
   const buildInviteUrl = (token: string) => `${window.location.origin}/?invite=${encodeURIComponent(token)}`;
 
   const copyText = async (value: string, label: string) => {
@@ -468,6 +499,49 @@ export function AdminView({
       });
     } finally {
       setRestoringDb(false);
+    }
+  };
+
+  const handleSyncDbToS3 = async () => {
+    setSyncingS3Db(true);
+    setRestoreBanner(null);
+    try {
+      const res = await api.syncAdminDbToS3();
+      await loadAdminData();
+      onNotify(
+        res.uploaded
+          ? `Cloud DB snapshot synced (${res.key}).`
+          : `S3 DB sync skipped (${res.reason ?? 'no changes'}).`,
+      );
+    } catch (err) {
+      onNotify(err instanceof ApiError ? err.message : 'Failed to sync database to S3.');
+    } finally {
+      setSyncingS3Db(false);
+    }
+  };
+
+  const confirmRestoreDbFromS3 = async () => {
+    setRestoringS3Db(true);
+    setRestoreBanner(null);
+    try {
+      const res = await api.restoreAdminDbFromS3();
+      await closeDialogAnimated(s3RestoreDialogRef.current);
+      setConfirmS3RestoreOpen(false);
+      await api.syncNow();
+      await loadAdminData();
+      onRefreshWorkspace();
+      const msg = `Database restored from S3 snapshot (${res.restoredUsers} users, ${res.restoredTasks} tasks). Safety backup saved locally.`;
+      setRestoreBanner({ type: 'success', text: msg });
+      onNotify(msg);
+    } catch (err) {
+      await closeDialogAnimated(s3RestoreDialogRef.current);
+      setConfirmS3RestoreOpen(false);
+      setRestoreBanner({
+        type: 'danger',
+        text: err instanceof ApiError ? err.message : 'S3 database restore failed.',
+      });
+    } finally {
+      setRestoringS3Db(false);
     }
   };
 
@@ -670,12 +744,22 @@ export function AdminView({
               <span className="kpi-sub">Ready for new signups</span>
             </div>
             <div className="card kpi-card">
-              <span className="kpi-label">Database Size</span>
+              <span className="kpi-label">Database Size &amp; Schema</span>
               <span className="kpi-value">{formatBytes(overview.dbSizeBytes)}</span>
               <span className="kpi-sub" style={{ overflowWrap: 'anywhere' }}>
+                Schema v{overview.schemaVersion ?? 1} ·{' '}
+                {overview.dbOutsideAppDir ? 'Persistent (outside app dir)' : 'Inside app dir'} ·{' '}
                 {overview.dbPath}
               </span>
             </div>
+          </div>
+        ) : null}
+
+        {overview && overview.dbOutsideAppDir === false ? (
+          <div className="alert-banner alert-danger" role="alert">
+            <span>
+              <strong>Persistence Warning:</strong> SQLite is currently stored inside the deployment directory (<code>{overview.dbPath}</code>). Set <code>MYTASKS_DB_PATH=~/mytasks-data/mytasks.db</code> in Hostinger Environment Variables so auto-deploys never overwrite user data.
+            </span>
           </div>
         ) : null}
 
@@ -725,7 +809,37 @@ export function AdminView({
                 <Upload size={16} aria-hidden="true" />
                 <span>Restore Database (.db)</span>
               </button>
+
+              {overview?.s3DbSync?.enabled ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    disabled={syncingS3Db || !syncStatus.online}
+                    onClick={() => void handleSyncDbToS3()}
+                  >
+                    <RefreshCw size={16} className={syncingS3Db ? 'spin-icon' : undefined} aria-hidden="true" />
+                    <span>{syncingS3Db ? 'Syncing S3…' : 'Sync DB to S3'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={restoringS3Db || !syncStatus.online}
+                    onClick={() => setConfirmS3RestoreOpen(true)}
+                  >
+                    <span>Restore Latest from S3</span>
+                  </button>
+                </>
+              ) : null}
             </div>
+
+            {overview?.s3DbSync ? (
+              <p className="field-hint" style={{ margin: 0 }}>
+                {overview.s3DbSync.enabled
+                  ? `S3 Cloud DB Auto-Sync active (${overview.s3DbSync.latestKey}).${overview.s3DbSync.lastSyncAt ? ` Last synced ${new Date(overview.s3DbSync.lastSyncAt).toLocaleString()}.` : ''}${overview.s3DbSync.lastError ? ` Error: ${overview.s3DbSync.lastError}` : ''}`
+                  : 'S3 Cloud DB Auto-Sync is inactive in this runtime (auto-enables on Linux production with S3 credentials, or set MYTASKS_S3_DB_SYNC=1).'}
+              </p>
+            ) : null}
           </div>
 
           {/* Invite Users */}
@@ -1489,6 +1603,42 @@ export function AdminView({
           </button>
           <button type="button" className="btn btn-danger" disabled={restoringDb} onClick={() => void confirmRestoreDb()}>
             {restoringDb ? 'Restoring…' : 'Restore Database'}
+          </button>
+        </div>
+      </dialog>
+
+      {/* Confirm S3 DB Restore Dialog */}
+      <dialog ref={s3RestoreDialogRef} aria-labelledby={s3RestoreTitleId} closedby="any">
+        <div className="dialog-header">
+          <h1 id={s3RestoreTitleId} className="dialog-title">
+            Restore Latest S3 Cloud Database?
+          </h1>
+        </div>
+        <div className="dialog-body">
+          <p style={{ margin: 0 }}>
+            Download and restore <code>{overview?.s3DbSync?.latestKey ?? 'mytasks-latest.db'}</code> from S3? A safety backup of the current local database will be saved first.
+          </p>
+        </div>
+        <div className="dialog-footer">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            autoFocus
+            onClick={() =>
+              void closeDialogAnimated(s3RestoreDialogRef.current).then(() =>
+                setConfirmS3RestoreOpen(false),
+              )
+            }
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={restoringS3Db}
+            onClick={() => void confirmRestoreDbFromS3()}
+          >
+            {restoringS3Db ? 'Restoring…' : 'Restore from S3'}
           </button>
         </div>
       </dialog>

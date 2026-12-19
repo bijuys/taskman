@@ -25,9 +25,15 @@ A multi-user invite-only SaaS & mobile offline-capable PWA for daily task planni
 - **Typecheck**: `npm run typecheck`
 - **Emergency Password Reset (CLI)**: `npm run reset-password`
 
-## Persistent Database Environment Variable
+## Persistent Database & Smooth Feature Upgrades (Hostinger / Git Auto-Deploy)
 
-Set `MYTASKS_DB_PATH` to a persistent path outside the deployment folder (for example `/var/lib/mytasks/mytasks.db`) so redeployments never overwrite your database. Optional one-time bootstrap variables: `MYTASKS_SUPER_ADMIN_EMAIL` and `MYTASKS_SUPER_ADMIN_PASSWORD`.
+Git auto-deployments (such as Hostinger shared hosting) replace or reset files inside the repository folder on every push. Keep SQLite outside the deployment folder and enable cloud safety snapshots:
+
+1. **Set `MYTASKS_DB_PATH=~/mytasks-data/mytasks.db`** in your Hostinger Environment Variables (`~` expands automatically to your home folder outside the deploy directory). On Linux production runtimes outside dev mode, MyTasks also defaults to `~/mytasks-data/mytasks.db` automatically if unset and adopts any existing `./data/mytasks.db` on first startup.
+2. **Automatic S3 Cloud DB Sync & Recovery**: When Amazon S3 credentials are configured, Linux production builds automatically sync hot SQLite snapshots (`db/mytasks-latest.db` and daily archives `db/daily/mytasks-YYYY-MM-DD.db`) and auto-restore if a deploy starts with a missing or empty local database (override with `MYTASKS_S3_DB_SYNC=1` or `0`).
+3. **Versioned Schema Migrations & Pre-Upgrade Backups**: Every new feature adds an immutable versioned migration in `server/migrations.ts` (`PRAGMA user_version` + `schema_migrations`). Whenever pending migrations run on an existing database, MyTasks automatically writes a local pre-upgrade `.bak` file before upgrading tables.
+
+Optional one-time bootstrap variables: `MYTASKS_SUPER_ADMIN_EMAIL` and `MYTASKS_SUPER_ADMIN_PASSWORD`.
 
 
 ## Image Storage (Amazon S3 + WebP)

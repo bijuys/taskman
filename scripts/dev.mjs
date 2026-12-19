@@ -3,8 +3,9 @@ import path from 'node:path';
 
 const viteCli = path.resolve('node_modules', 'vite', 'bin', 'vite.js');
 
-const server = spawn(process.execPath, ['--watch', '--import', 'tsx', 'server/index.ts'], { stdio: 'inherit' });
-const client = spawn(process.execPath, [viteCli, '--host'], { stdio: 'inherit' });
+const devEnv = { ...process.env, MYTASKS_DEV: '1' };
+const server = spawn(process.execPath, ['--watch', '--import', 'tsx', 'server/index.ts'], { stdio: 'inherit', env: devEnv });
+const client = spawn(process.execPath, [viteCli, '--host'], { stdio: 'inherit', env: devEnv });
 
 function shutdown(signal) {
   if (!server.killed) server.kill(signal);

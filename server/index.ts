@@ -4,7 +4,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import tls from 'node:tls';
 import { getUserByEmail, hashPassword, hasSuperAdmin, isValidEmail, normalizeEmail } from './auth.js';
-import { createDatabaseBox, seedDefaultCategories } from './db.js';
+import {
+  adoptDatabaseIfPresent,
+  createDatabaseBox,
+  isDatabaseOutsideAppDir,
+  resolveRuntimeDatabasePath,
+  seedDefaultCategories,
+} from './db.js';
+import { createDbCloudSyncFromEnv } from './dbCloudSync.js';
 import { createImageStorageFromEnv } from './imageStorage.js';
 import { createApp } from './routes.js';
 
@@ -63,73 +70,127 @@ function configureSystemTlsCertificates(): void {
   }
 }
 
-loadDotEnvIfPresent();
-configureSystemTlsCertificates();
+async function startServer(): Promise<void> {
+  loadDotEnvIfPresent();
+  configureSystemTlsCertificates();
 
-const box = createDatabaseBox();
-const imageStorage = createImageStorageFromEnv();
-
-// Optional non-interactive super admin bootstrap via environment variables
-const envAdminEmail = process.env.MYTASKS_SUPER_ADMIN_EMAIL?.trim();
-const envAdminPass = process.env.MYTASKS_SUPER_ADMIN_PASSWORD ?? '';
-if (envAdminEmail && envAdminPass.length >= 8 && !hasSuperAdmin(box.db)) {
-  const normalized = normalizeEmail(envAdminEmail);
-  if (isValidEmail(normalized) && !getUserByEmail(box.db, normalized)) {
-    const nowIso = new Date().toISOString();
-    const res = box.db
-      .prepare(
-        `INSERT INTO users (email, password_hash, role, display_name, avatar_image_id, is_active, created_at, updated_at)
-         VALUES (?, ?, 'super_admin', 'Super Admin', NULL, 1, ?, ?)`,
-      )
-      .run(normalized, hashPassword(envAdminPass), nowIso, nowIso);
-    seedDefaultCategories(box.db, Number(res.lastInsertRowid));
-    console.log(`Bootstrapped Super Admin account for ${normalized}.`);
+  const targetDbPath = resolveRuntimeDatabasePath();
+  const legacyCwdDbPath = path.join(process.cwd(), 'data', 'mytasks.db');
+  if (isDatabaseOutsideAppDir(targetDbPath)) {
+    adoptDatabaseIfPresent(legacyCwdDbPath, targetDbPath);
   }
-}
 
-const app = createApp(box, { imageStorage });
-if (imageStorage.mode === 's3') {
-  console.log(`[MyTasks] Image storage active: S3 bucket "${imageStorage.bucketName}" (WebP).`);
-} else {
-  console.log('[MyTasks] Image storage active: SQLite (WebP).');
-}
+  const dbCloudSync = createDbCloudSyncFromEnv();
+  if (dbCloudSync.enabled) {
+    try {
+      await dbCloudSync.restoreFromS3IfNeeded(targetDbPath);
+    } catch (err) {
+      console.warn('[MyTasks] S3 startup DB auto-restore skipped due to error:', err);
+    }
+  }
 
-const clientDist = path.join(process.cwd(), 'dist', 'client');
-const legacyDist = path.join(process.cwd(), 'dist');
-const hasClientDist = fs.existsSync(path.join(clientDist, 'index.html'));
-const staticDir = hasClientDist ? clientDist : legacyDist;
-const staticRoot = hasClientDist ? './dist/client' : './dist';
+  const box = createDatabaseBox(targetDbPath);
+  const imageStorage = createImageStorageFromEnv();
 
-if (fs.existsSync(path.join(staticDir, 'index.html'))) {
-  app.use('/*', async (c, next) => {
-    await next();
-    if (c.req.path.startsWith('/api/')) return;
-    if (c.req.path === '/sw.js' || c.req.path === '/' || c.req.path === '/index.html') {
+  if (!isDatabaseOutsideAppDir(box.dbPath)) {
+    console.warn(
+      `[MyTasks] WARNING: Database path "${box.dbPath}" is inside the app directory. Set MYTASKS_DB_PATH=~/mytasks-data/mytasks.db so auto-deploys never overwrite user data.`,
+    );
+  } else {
+    console.log(`[MyTasks] Persistent database path active (outside app dir): ${box.dbPath}`);
+  }
+
+  // Optional non-interactive super admin bootstrap via environment variables
+  const envAdminEmail = process.env.MYTASKS_SUPER_ADMIN_EMAIL?.trim();
+  const envAdminPass = process.env.MYTASKS_SUPER_ADMIN_PASSWORD ?? '';
+  if (envAdminEmail && envAdminPass.length >= 8 && !hasSuperAdmin(box.db)) {
+    const normalized = normalizeEmail(envAdminEmail);
+    if (isValidEmail(normalized) && !getUserByEmail(box.db, normalized)) {
+      const nowIso = new Date().toISOString();
+      const res = box.db
+        .prepare(
+          `INSERT INTO users (email, password_hash, role, display_name, avatar_image_id, is_active, created_at, updated_at)
+           VALUES (?, ?, 'super_admin', 'Super Admin', NULL, 1, ?, ?)`,
+        )
+        .run(normalized, hashPassword(envAdminPass), nowIso, nowIso);
+      seedDefaultCategories(box.db, Number(res.lastInsertRowid));
+      console.log(`Bootstrapped Super Admin account for ${normalized}.`);
+    }
+  }
+
+  if (dbCloudSync.enabled) {
+    void dbCloudSync.syncNow(box.db).catch(() => {});
+  }
+
+  const app = createApp(box, { imageStorage, dbCloudSync });
+  if (imageStorage.mode === 's3') {
+    console.log(`[MyTasks] Image storage active: S3 bucket "${imageStorage.bucketName}" (WebP).`);
+  } else {
+    console.log('[MyTasks] Image storage active: SQLite (WebP).');
+  }
+
+  const clientDist = path.join(process.cwd(), 'dist', 'client');
+  const legacyDist = path.join(process.cwd(), 'dist');
+  const hasClientDist = fs.existsSync(path.join(clientDist, 'index.html'));
+  const staticDir = hasClientDist ? clientDist : legacyDist;
+  const staticRoot = hasClientDist ? './dist/client' : './dist';
+
+  if (fs.existsSync(path.join(staticDir, 'index.html'))) {
+    app.use('/*', async (c, next) => {
+      await next();
+      if (c.req.path.startsWith('/api/')) return;
+      if (c.req.path === '/sw.js' || c.req.path === '/' || c.req.path === '/index.html') {
+        c.header('Cache-Control', 'no-cache');
+      } else if (c.req.path.startsWith('/assets/')) {
+        c.header('Cache-Control', 'public, max-age=31536000, immutable');
+      } else if (c.req.path === '/manifest.webmanifest') {
+        c.header('Cache-Control', 'public, max-age=3600');
+      }
+    });
+    app.use('/*', serveStatic({ root: staticRoot }));
+    app.get('*', async (c) => {
+      if (c.req.path.startsWith('/api/')) {
+        return c.json({ error: 'Not found.' }, 404);
+      }
       c.header('Cache-Control', 'no-cache');
-    } else if (c.req.path.startsWith('/assets/')) {
-      c.header('Cache-Control', 'public, max-age=31536000, immutable');
-    } else if (c.req.path === '/manifest.webmanifest') {
-      c.header('Cache-Control', 'public, max-age=3600');
-    }
+      const indexHtml = fs.readFileSync(path.join(staticDir, 'index.html'), 'utf-8');
+      return c.html(indexHtml);
+    });
+  }
+
+  const rawPort = process.env.PORT?.trim();
+  const parsedPort = rawPort ? Number(rawPort) : 3000;
+  const port = Number.isInteger(parsedPort) && parsedPort > 0 ? parsedPort : 3000;
+  const hostname = process.env.HOST?.trim() || '0.0.0.0';
+
+  const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
+    console.log(
+      `MyTasks server listening on http://localhost:${info.port} (network: ${hostname}:${info.port})`,
+    );
   });
-  app.use('/*', serveStatic({ root: staticRoot }));
-  app.get('*', async (c) => {
-    if (c.req.path.startsWith('/api/')) {
-      return c.json({ error: 'Not found.' }, 404);
+
+  let shuttingDown = false;
+  const handleShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[MyTasks] Received ${signal}; flushing database state...`);
+    if (dbCloudSync.enabled) {
+      await dbCloudSync.flush(() => box.db);
     }
-    c.header('Cache-Control', 'no-cache');
-    const indexHtml = fs.readFileSync(path.join(staticDir, 'index.html'), 'utf-8');
-    return c.html(indexHtml);
-  });
+    try {
+      box.db.pragma('wal_checkpoint(TRUNCATE)');
+      box.db.close();
+    } catch {
+      // Ignore close errors during exit
+    }
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+
+  process.on('SIGINT', () => void handleShutdown('SIGINT'));
+  process.on('SIGTERM', () => void handleShutdown('SIGTERM'));
 }
 
-const rawPort = process.env.PORT?.trim();
-const parsedPort = rawPort ? Number(rawPort) : 3000;
-const port = Number.isInteger(parsedPort) && parsedPort > 0 ? parsedPort : 3000;
-const hostname = process.env.HOST?.trim() || '0.0.0.0';
-
-serve({ fetch: app.fetch, port, hostname }, (info) => {
-  console.log(
-    `MyTasks server listening on http://localhost:${info.port} (network: ${hostname}:${info.port})`,
-  );
-});
+void startServer();

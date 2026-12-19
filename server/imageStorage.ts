@@ -280,7 +280,16 @@ export function createSqliteImageStorage(): ImageStorage {
   };
 }
 
-export function createImageStorageFromEnv(): ImageStorage {
+export interface S3EnvConfig {
+  bucket: string;
+  prefix: string;
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  endpoint?: string;
+}
+
+export function resolveS3ConfigFromEnv(): S3EnvConfig | null {
   const bucket = (process.env.S3_BUCKET || process.env.BUCKET || '').trim();
   const accessKeyId = (process.env.AWS_ACCESS_KEY_ID || process.env.ACCESS_KEY_ID || '').trim();
   const secretAccessKey = (
@@ -297,15 +306,31 @@ export function createImageStorageFromEnv(): ImageStorage {
   const prefix = (process.env.S3_PREFIX || 'mytasks').trim();
   const endpoint = (process.env.S3_ENDPOINT || '').trim() || undefined;
 
-  if (bucket && accessKeyId && secretAccessKey) {
+  if (!bucket || !accessKeyId || !secretAccessKey) {
+    return null;
+  }
+
+  return {
+    bucket,
+    prefix,
+    region,
+    accessKeyId,
+    secretAccessKey,
+    endpoint,
+  };
+}
+
+export function createImageStorageFromEnv(): ImageStorage {
+  const cfg = resolveS3ConfigFromEnv();
+  if (cfg) {
     return createS3ImageStorage({
-      bucket,
-      prefix,
+      bucket: cfg.bucket,
+      prefix: cfg.prefix,
       transport: createAwsS3Transport({
-        region,
-        accessKeyId,
-        secretAccessKey,
-        endpoint,
+        region: cfg.region,
+        accessKeyId: cfg.accessKeyId,
+        secretAccessKey: cfg.secretAccessKey,
+        endpoint: cfg.endpoint,
       }),
     });
   }

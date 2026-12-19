@@ -50,6 +50,15 @@ export interface InviteValidation {
   error?: string;
 }
 
+export interface DbCloudSyncStatus {
+  enabled: boolean;
+  bucketName: string | null;
+  latestKey: string | null;
+  lastSyncAt: string | null;
+  lastRestoreAt: string | null;
+  lastError: string | null;
+}
+
 export interface AdminOverview {
   totalUsers: number;
   activeUsers: number;
@@ -58,8 +67,11 @@ export interface AdminOverview {
   activeInvites: number;
   dbSizeBytes: number;
   dbPath: string;
+  dbOutsideAppDir?: boolean;
+  schemaVersion?: number;
   imageStorageMode?: 's3' | 'sqlite';
   s3Bucket?: string | null;
+  s3DbSync?: DbCloudSyncStatus;
 }
 
 export interface AdminUser {

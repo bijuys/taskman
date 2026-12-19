@@ -1,7 +1,15 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { Hono } from 'hono';
-import type { DatabaseBox, DbInvite, DbUser, UserRole } from './db.js';
+import {
+  getSchemaVersion,
+  isDatabaseOutsideAppDir,
+  type DatabaseBox,
+  type DbInvite,
+  type DbUser,
+  type UserRole,
+} from './db.js';
+import { createNoopDbCloudSync, type DbCloudSync } from './dbCloudSync.js';
 import {
   getUserByEmail,
   getUserById,
@@ -37,6 +45,7 @@ export function registerAdminRoutes(
   app: Hono<{ Variables: AdminRouteVariables }>,
   getBox: () => DatabaseBox,
   imageStorage: ImageStorage = createSqliteImageStorage(),
+  dbCloudSync: DbCloudSync = createNoopDbCloudSync(),
 ) {
   app.use('/api/admin/*', async (c, next) => {
     if (c.get('userRole') !== 'super_admin') {
@@ -84,8 +93,11 @@ export function registerAdminRoutes(
       activeInvites,
       dbSizeBytes,
       dbPath: box.dbPath === ':memory:' ? ':memory:' : box.dbPath,
+      dbOutsideAppDir: isDatabaseOutsideAppDir(box.dbPath),
+      schemaVersion: getSchemaVersion(db),
       imageStorageMode: imageStorage.mode,
       s3Bucket: imageStorage.bucketName,
+      s3DbSync: dbCloudSync.getStatus(),
     });
   });
 
@@ -428,6 +440,55 @@ export function registerAdminRoutes(
     } catch (err) {
       return c.json(
         { error: err instanceof Error ? err.message : 'Failed to restore SQLite database.' },
+        400,
+      );
+    }
+  });
+
+  app.post('/api/admin/db/sync-s3', async (c) => {
+    if (!dbCloudSync.enabled) {
+      return c.json(
+        { error: 'S3 database cloud sync is not active on this environment.' },
+        400,
+      );
+    }
+    const box = getBox();
+    try {
+      const result = await dbCloudSync.syncNow(box.db, { allowEmpty: false });
+      return c.json({
+        ok: true,
+        ...result,
+        status: dbCloudSync.getStatus(),
+      });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Failed to sync database to S3.' },
+        502,
+      );
+    }
+  });
+
+  app.post('/api/admin/db/restore-s3', async (c) => {
+    if (!dbCloudSync.enabled) {
+      return c.json(
+        { error: 'S3 database cloud sync is not active on this environment.' },
+        400,
+      );
+    }
+    const box = getBox();
+    try {
+      const result = await dbCloudSync.restoreLatestIntoBox(box, {
+        userId: c.get('userId'),
+        sessionId: c.get('sessionId'),
+      });
+      return c.json({
+        ok: true,
+        ...result,
+        status: dbCloudSync.getStatus(),
+      });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Failed to restore database from S3.' },
         400,
       );
     }

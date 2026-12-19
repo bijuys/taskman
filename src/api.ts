@@ -368,6 +368,19 @@ export const api = {
       body: formData,
     });
   },
+  syncAdminDbToS3: () => {
+    requireOnline('sync database snapshot to S3');
+    return request<{ ok: boolean; uploaded: boolean; key: string | null; reason?: string }>(
+      '/api/admin/db/sync-s3',
+      { method: 'POST' },
+    );
+  },
+  restoreAdminDbFromS3: () => {
+    requireOnline('restore database snapshot from S3');
+    return request<RestoreDbResult & { ok: boolean }>('/api/admin/db/restore-s3', {
+      method: 'POST',
+    });
+  },
   getAdminAiSettings: () => {
     requireOnline('load AI provider settings');
     return request<{ settings: AdminAiSettings }>('/api/admin/ai-settings');

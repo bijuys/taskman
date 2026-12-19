@@ -39,12 +39,8 @@ import {
   isAiConfigured,
 } from './ai.js';
 import { getQuoteById, listQuotes, pickRandomActiveQuote, serializeQuote } from './quotes.js';
-import {
-  createSqliteImageStorage,
-  type ImageRecordRow,
-  type ImageStorage,
-  type StoredImageMeta,
-} from './imageStorage.js';
+import { createSqliteImageStorage, type ImageRecordRow, type ImageStorage, type StoredImageMeta } from './imageStorage.js';
+import { createNoopDbCloudSync, type DbCloudSync } from './dbCloudSync.js';
 
 type AppVariables = AdminRouteVariables;
 
@@ -253,17 +249,18 @@ function validateInviteRow(invite: DbInvite | undefined): { valid: boolean; reas
 
 export function createApp(
   dbOrBox: DatabaseSync | DatabaseBox,
-  options?: { imageStorage?: ImageStorage },
+  options?: { imageStorage?: ImageStorage; dbCloudSync?: DbCloudSync },
 ) {
   const box: DatabaseBox =
     'db' in dbOrBox && 'dbPath' in dbOrBox
       ? dbOrBox
       : { db: dbOrBox, dbPath: dbOrBox.name || ':memory:' };
   const imageStorage = options?.imageStorage ?? createSqliteImageStorage();
+  const dbCloudSync = options?.dbCloudSync ?? createNoopDbCloudSync();
 
   const app = new Hono<{ Variables: AppVariables }>();
 
-  // Security and privacy headers on every API response
+  // Security, privacy headers, and debounced S3 DB snapshot sync on successful writes
   app.use('/api/*', async (c, next) => {
     await next();
     c.header('X-Content-Type-Options', 'nosniff');
@@ -271,6 +268,17 @@ export function createApp(
     c.header('Permissions-Policy', 'geolocation=(), camera=(), microphone=(), accelerometer=()');
     if (!c.res.headers.has('Cache-Control')) {
       c.header('Cache-Control', 'no-store');
+    }
+    if (
+      dbCloudSync.enabled &&
+      c.res.status < 400 &&
+      (c.req.method === 'POST' ||
+        c.req.method === 'PUT' ||
+        c.req.method === 'PATCH' ||
+        c.req.method === 'DELETE') &&
+      c.req.path !== '/api/admin/db/sync-s3'
+    ) {
+      dbCloudSync.scheduleSync(() => box.db);
     }
   });
 
@@ -693,7 +701,7 @@ export function createApp(
   });
 
   // --- Super Admin Area ---
-  registerAdminRoutes(app, () => box, imageStorage);
+  registerAdminRoutes(app, () => box, imageStorage, dbCloudSync);
 
   // --- Categories ---
   app.get('/api/categories', (c) => {

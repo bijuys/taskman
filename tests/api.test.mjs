@@ -4,7 +4,16 @@ import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createDatabase, createDatabaseBox, resolveDatabasePath } from '../dist/db.js';
+import {
+  adoptDatabaseIfPresent,
+  createDatabase,
+  createDatabaseBox,
+  getSchemaVersion,
+  isDatabaseOutsideAppDir,
+  resolveDatabasePath,
+} from '../dist/db.js';
+import { createS3DbCloudSync } from '../dist/dbCloudSync.js';
+import { LATEST_SCHEMA_VERSION, listAppliedMigrations } from '../dist/migrations.js';
 import { createS3ImageStorage } from '../dist/imageStorage.js';
 import { createApp } from '../dist/routes.js';
 import { addDays, getServerToday } from '../dist/date.js';
@@ -1091,4 +1100,186 @@ test('Starter quotes seeding, Super Admin quotes CRUD, AI settings masking, and 
   client.setCookie(adminCookie);
   const delQuote = await client.req(`/api/admin/quotes/${customQuoteId}`, { method: 'DELETE' });
   assert.equal(delQuote.status, 200);
+});
+
+test('DB tilde expansion, outside-app detection, versioned migrations with .bak backup, and S3 DB cloud sync/recovery', async () => {
+  // 1. Tilde path expansion and outside-app directory checks
+  const prev = process.env.MYTASKS_DB_PATH;
+  try {
+    process.env.MYTASKS_DB_PATH = '~/mytasks-data/mytasks.db';
+    const resolvedHome = resolveDatabasePath();
+    assert.equal(resolvedHome, path.join(os.homedir(), 'mytasks-data', 'mytasks.db'));
+    assert.equal(isDatabaseOutsideAppDir(resolvedHome), true);
+    assert.equal(isDatabaseOutsideAppDir(path.join(process.cwd(), 'data', 'mytasks.db')), false);
+  } finally {
+    if (prev === undefined) delete process.env.MYTASKS_DB_PATH;
+    else process.env.MYTASKS_DB_PATH = prev;
+  }
+
+  // 2. Simulate an older database without `schema_migrations` / `quotes`, confirm pre-upgrade .bak & data preservation
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mytasks-upgrade-'));
+  try {
+    const legacyPath = path.join(tmpDir, 'legacy.db');
+    const legacyDb = new Database(legacyPath);
+    legacyDb.exec(`
+      CREATE TABLE users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE categories (
+        id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        color TEXT NOT NULL,
+        icon TEXT NOT NULL DEFAULT 'folder',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        color TEXT NOT NULL DEFAULT '#6366f1',
+        description TEXT NOT NULL DEFAULT '',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE images (
+        id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        mime_type TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        data BLOB NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE tasks (
+        id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        image_id TEXT,
+        scheduled_date TEXT NOT NULL,
+        deadline TEXT,
+        priority TEXT NOT NULL DEFAULT 'medium',
+        category_id TEXT,
+        estimated_minutes INTEGER,
+        auto_rollover INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'pending',
+        completed_at TEXT,
+        completion_note TEXT NOT NULL DEFAULT '',
+        root_task_id TEXT,
+        origin_date TEXT,
+        carried_from_task_id TEXT,
+        carried_to_task_id TEXT,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    const now = new Date().toISOString();
+    legacyDb
+      .prepare('INSERT INTO users (id, email, password_hash, created_at, updated_at) VALUES (1, ?, ?, ?, ?)')
+      .run('existing@mytasks.app', 'hash-keep', now, now);
+    legacyDb
+      .prepare('INSERT INTO tasks (id, user_id, title, scheduled_date, created_at, updated_at) VALUES (?, 1, ?, ?, ?, ?)')
+      .run('t-keep-1', 'Preserve me across upgrade', '2026-12-19', now, now);
+    legacyDb.close();
+
+    // Adopt into target persistent path & upgrade schema
+    const targetPath = path.join(tmpDir, 'persistent', 'mytasks.db');
+    assert.equal(adoptDatabaseIfPresent(legacyPath, targetPath), true);
+    assert.equal(adoptDatabaseIfPresent(legacyPath, targetPath), false);
+
+    const upgraded = createDatabase(targetPath);
+    try {
+      assert.equal(getSchemaVersion(upgraded), LATEST_SCHEMA_VERSION);
+      assert.ok(listAppliedMigrations(upgraded).length >= 2);
+      const user = upgraded.prepare('SELECT email, role FROM users WHERE id = 1').get();
+      assert.equal(user.email, 'existing@mytasks.app');
+      assert.equal(user.role, 'user');
+      const task = upgraded.prepare('SELECT title FROM tasks WHERE id = ?').get('t-keep-1');
+      assert.equal(task.title, 'Preserve me across upgrade');
+      const bakFiles = fs
+        .readdirSync(path.dirname(targetPath))
+        .filter((f) => f.startsWith('mytasks.db.pre-v') && f.endsWith('.bak'));
+      assert.equal(bakFiles.length, 1);
+    } finally {
+      upgraded.close();
+    }
+
+    // 3. S3 DB Cloud Sync upload, empty-DB protection, startup auto-restore, and Admin sync/restore endpoints
+    const objects = new Map();
+    const transport = {
+      async putObject({ key, body }) {
+        objects.set(key, new Uint8Array(body));
+      },
+      async getObject({ key }) {
+        return objects.get(key) ?? null;
+      },
+      async deleteObject({ key }) {
+        objects.delete(key);
+      },
+    };
+    const dbCloudSync = createS3DbCloudSync({
+      bucket: 'test-db-bucket',
+      prefix: 'prod',
+      transport,
+      debounceMs: 25,
+    });
+
+    const box = createDatabaseBox(path.join(tmpDir, 'live.db'));
+    const client = createTestClient(box, { dbCloudSync });
+
+    // 0-user empty DB must never overwrite S3
+    const emptySync = await dbCloudSync.syncNow(box.db);
+    assert.equal(emptySync.uploaded, false);
+    assert.equal(objects.size, 0);
+
+    await client.req('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'cloud@mytasks.app', password: 'StrongPassword!1' }),
+    });
+    await client.req('/api/tasks', {
+      method: 'POST',
+      body: JSON.stringify({ title: 'Cloud Persisted Task' }),
+    });
+
+    const overviewRes = await client.req('/api/admin/overview');
+    assert.equal(overviewRes.status, 200);
+    assert.equal(overviewRes.json.schemaVersion, LATEST_SCHEMA_VERSION);
+    assert.equal(overviewRes.json.s3DbSync.enabled, true);
+
+    const syncRes = await client.req('/api/admin/db/sync-s3', { method: 'POST' });
+    assert.equal(syncRes.status, 200);
+    assert.equal(syncRes.json.uploaded, true);
+    assert.ok(objects.has('prod/db/mytasks-latest.db'));
+
+    // Simulate wiped deployment directory -> fresh target path restores from S3 on startup
+    const wipedTargetPath = path.join(tmpDir, 'fresh-deploy', 'mytasks.db');
+    const restored = await dbCloudSync.restoreFromS3IfNeeded(wipedTargetPath);
+    assert.equal(restored, true);
+    const recoveredDb = createDatabase(wipedTargetPath);
+    try {
+      const recoveredTask = recoveredDb
+        .prepare('SELECT title FROM tasks WHERE title = ?')
+        .get('Cloud Persisted Task');
+      assert.ok(recoveredTask);
+    } finally {
+      recoveredDb.close();
+    }
+
+    // Manual restore from S3 via admin endpoint
+    const restoreAdminRes = await client.req('/api/admin/db/restore-s3', { method: 'POST' });
+    assert.equal(restoreAdminRes.status, 200);
+    assert.equal(restoreAdminRes.json.restoredUsers, 1);
+    assert.equal(restoreAdminRes.json.restoredTasks, 1);
+    dbCloudSync.cancelPending();
+    box.db.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
