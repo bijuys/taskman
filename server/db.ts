@@ -219,69 +219,91 @@ export function adoptDatabaseIfPresent(sourcePath: string, targetPath: string): 
   }
 }
 
+function tryOpenSqliteWithPragmas(candidatePath: string): DatabaseSync {
+  fs.mkdirSync(path.dirname(candidatePath), { recursive: true });
+  const db = new Database(candidatePath);
+  try {
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+    `);
+  } catch (pragmaErr) {
+    // Shared/network host filesystems sometimes reject WAL shm/mmap; fall back to DELETE mode.
+    try {
+      db.exec(`
+        PRAGMA journal_mode = DELETE;
+        PRAGMA foreign_keys = ON;
+        PRAGMA busy_timeout = 5000;
+      `);
+    } catch {
+      db.close();
+      throw pragmaErr;
+    }
+  }
+  return db;
+}
+
 function openSqliteConnection(resolvedPath: string, allowEnvFallback: boolean): DatabaseSync {
   if (resolvedPath === ':memory:') {
-    return new Database(':memory:');
+    const mem = new Database(':memory:');
+    mem.exec(`
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+    `);
+    return mem;
   }
   try {
-    fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
-    return new Database(resolvedPath);
+    return tryOpenSqliteWithPragmas(resolvedPath);
   } catch (err) {
     const code =
       typeof err === 'object' && err !== null && 'code' in err
         ? String((err as { code?: unknown }).code)
         : '';
-    const isRecoverableFsErr =
-      code === 'EACCES' ||
-      code === 'EPERM' ||
-      code === 'EROFS' ||
-      code === 'ENOENT' ||
-      code === 'SQLITE_CANTOPEN';
 
-    if (allowEnvFallback && isRecoverableFsErr) {
-      const homeFallback = getHomePersistentDatabasePath();
-      if (path.resolve(resolvedPath) !== path.resolve(homeFallback)) {
+    if (allowEnvFallback) {
+      const candidates = [
+        getHomePersistentDatabasePath(),
+        path.join(process.cwd(), 'data', 'mytasks.db'),
+        path.join(os.tmpdir(), 'mytasks-data', 'mytasks.db'),
+      ];
+
+      for (const candidate of candidates) {
+        if (path.resolve(resolvedPath) === path.resolve(candidate)) continue;
         try {
-          fs.mkdirSync(path.dirname(homeFallback), { recursive: true });
-          const homeDb = new Database(homeFallback);
+          const fallbackDb = tryOpenSqliteWithPragmas(candidate);
           console.error(
-            `[MyTasks] Cannot open MYTASKS_DB_PATH="${resolvedPath}" (${code || 'error'}); falling back to persistent home path "${homeFallback}".`,
+            `[MyTasks] Cannot open DB at "${resolvedPath}" (${code || (err instanceof Error ? err.message : 'error')}); using fallback "${candidate}".`,
           );
-          return homeDb;
+          return fallbackDb;
         } catch {
-          // Try workspace fallback next
+          // Try next fallback location
         }
-      }
-
-      const cwdFallback = path.join(process.cwd(), 'data', 'mytasks.db');
-      if (path.resolve(resolvedPath) !== path.resolve(cwdFallback)) {
-        console.error(
-          `[MyTasks] Cannot open MYTASKS_DB_PATH="${resolvedPath}" (${code || 'error'}); falling back to "${cwdFallback}" (WARNING: inside deploy directory).`,
-        );
-        fs.mkdirSync(path.dirname(cwdFallback), { recursive: true });
-        return new Database(cwdFallback);
       }
     }
     throw err;
   }
 }
 
-export function createDatabase(dbPath?: string): DatabaseSync {
+export function createDatabase(
+  dbPath?: string,
+  options?: { allowFallback?: boolean },
+): DatabaseSync {
   const resolvedPath = resolveDatabasePath(dbPath);
-  const db = openSqliteConnection(resolvedPath, dbPath === undefined);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
-    PRAGMA busy_timeout = 5000;
-  `);
+  const allowFallback = options?.allowFallback ?? dbPath === undefined;
+  const db = openSqliteConnection(resolvedPath, allowFallback);
+  const activePath = resolvedPath === ':memory:' ? ':memory:' : db.name || resolvedPath;
 
-  runDatabaseMigrations(db, resolvedPath);
+  runDatabaseMigrations(db, activePath);
 
   return db;
 }
 
-export function createDatabaseBox(dbPath?: string): DatabaseBox {
-  const db = createDatabase(dbPath);
+export function createDatabaseBox(
+  dbPath?: string,
+  options?: { allowFallback?: boolean },
+): DatabaseBox {
+  const db = createDatabase(dbPath, options);
   const resolved = resolveDatabasePath(dbPath);
   const activePath = resolved === ':memory:' ? ':memory:' : db.name || resolved;
   return { db, dbPath: activePath };

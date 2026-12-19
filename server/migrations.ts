@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
@@ -407,9 +408,14 @@ function createPreMigrationSafetyBackup(
   } catch {
     // Ignore if WAL is not active yet
   }
-  fs.copyFileSync(dbFilePath, backupPath);
-  pruneOldPreMigrateBackups(dbFilePath);
-  return backupPath;
+  try {
+    fs.copyFileSync(dbFilePath, backupPath);
+    pruneOldPreMigrateBackups(dbFilePath);
+    return backupPath;
+  } catch (err) {
+    console.warn(`[MyTasks] Could not write pre-upgrade backup "${backupPath}":`, err);
+    return null;
+  }
 }
 
 export function getSchemaVersion(db: DatabaseSync): number {

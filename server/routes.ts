@@ -282,6 +282,11 @@ export function createApp(
     }
   });
 
+  // --- Health probe ---
+  app.get('/api/health', (c) => {
+    return c.json({ ok: true });
+  });
+
   // --- Public auth status / super-admin setup / invite signup / login / logout ---
   app.get('/api/auth/status', (c) => {
     const db = box.db;

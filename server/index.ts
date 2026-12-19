@@ -11,8 +11,8 @@ import {
   resolveRuntimeDatabasePath,
   seedDefaultCategories,
 } from './db.js';
-import { createDbCloudSyncFromEnv } from './dbCloudSync.js';
-import { createImageStorageFromEnv } from './imageStorage.js';
+import { createDbCloudSyncFromEnv, createNoopDbCloudSync } from './dbCloudSync.js';
+import { createImageStorageFromEnv, createSqliteImageStorage } from './imageStorage.js';
 import { createApp } from './routes.js';
 
 function loadDotEnvIfPresent(): void {
@@ -70,6 +70,10 @@ function configureSystemTlsCertificates(): void {
   }
 }
 
+process.on('unhandledRejection', (reason) => {
+  console.error('[MyTasks] Unhandled promise rejection:', reason);
+});
+
 loadDotEnvIfPresent();
 configureSystemTlsCertificates();
 
@@ -79,9 +83,23 @@ if (isDatabaseOutsideAppDir(targetDbPath)) {
   adoptDatabaseIfPresent(legacyCwdDbPath, targetDbPath);
 }
 
-const box = createDatabaseBox(targetDbPath);
-const imageStorage = createImageStorageFromEnv();
-const dbCloudSync = createDbCloudSyncFromEnv();
+const box = createDatabaseBox(targetDbPath, { allowFallback: true });
+const imageStorage = (() => {
+  try {
+    return createImageStorageFromEnv();
+  } catch (err) {
+    console.warn('[MyTasks] Failed to initialize S3 image storage, using SQLite:', err);
+    return createSqliteImageStorage();
+  }
+})();
+const dbCloudSync = (() => {
+  try {
+    return createDbCloudSyncFromEnv();
+  } catch (err) {
+    console.warn('[MyTasks] Failed to initialize S3 DB cloud sync, continuing without it:', err);
+    return createNoopDbCloudSync();
+  }
+})();
 
 if (!isDatabaseOutsideAppDir(box.dbPath)) {
   console.warn(
