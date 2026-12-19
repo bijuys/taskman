@@ -1272,6 +1272,16 @@ test('DB tilde expansion, outside-app detection, versioned migrations with .bak 
       recoveredDb.close();
     }
 
+    // Background non-blocking live restore into an empty active box
+    const emptyLiveBox = createDatabaseBox(path.join(tmpDir, 'empty-live.db'));
+    const liveRestored = await dbCloudSync.restoreEmptyLiveBoxFromS3IfPresent(emptyLiveBox);
+    assert.equal(liveRestored, true);
+    const liveRecoveredTask = emptyLiveBox.db
+      .prepare('SELECT title FROM tasks WHERE title = ?')
+      .get('Cloud Persisted Task');
+    assert.ok(liveRecoveredTask);
+    emptyLiveBox.db.close();
+
     // Manual restore from S3 via admin endpoint
     const restoreAdminRes = await client.req('/api/admin/db/restore-s3', { method: 'POST' });
     assert.equal(restoreAdminRes.status, 200);

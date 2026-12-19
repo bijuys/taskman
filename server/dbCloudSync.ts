@@ -22,6 +22,7 @@ export interface DbCloudSync {
   readonly enabled: boolean;
   getStatus(): DbCloudSyncStatus;
   restoreFromS3IfNeeded(targetDbPath: string): Promise<boolean>;
+  restoreEmptyLiveBoxFromS3IfPresent(box: DatabaseBox): Promise<boolean>;
   syncNow(db: DatabaseSync, options?: { tag?: string; allowEmpty?: boolean }): Promise<{ uploaded: boolean; key: string | null; reason?: string }>;
   scheduleSync(getDb: () => DatabaseSync): void;
   cancelPending(): void;
@@ -129,6 +130,9 @@ export function createNoopDbCloudSync(): DbCloudSync {
       lastError: null,
     }),
     async restoreFromS3IfNeeded() {
+      return false;
+    },
+    async restoreEmptyLiveBoxFromS3IfPresent() {
       return false;
     },
     async syncNow() {
@@ -281,6 +285,38 @@ export function createS3DbCloudSync(options: {
       lastError = null;
       console.log(
         `[MyTasks] Auto-restored SQLite database (${check.userCount} user(s)) from s3://${options.bucket}/${latestKey} -> ${targetDbPath}.`,
+      );
+      return true;
+    },
+    async restoreEmptyLiveBoxFromS3IfPresent(box: DatabaseBox) {
+      if (!box.dbPath || box.dbPath === ':memory:') return false;
+      if (countUsersInOpenDb(box.db) > 0) return false;
+
+      const bytes = await options.transport.getObject({ bucket: options.bucket, key: latestKey });
+      if (!bytes) return false;
+
+      const check = validateSqliteSnapshotBytes(bytes);
+      if (!check.valid || check.userCount === 0) return false;
+
+      // Re-check right before swapping in case a user completed initial setup during S3 fetch
+      if (countUsersInOpenDb(box.db) > 0) return false;
+
+      const { createDatabase } = await import('./db.js');
+      const tmpRestorePath = `${box.dbPath}.s3-restore-${Date.now()}.tmp`;
+      fs.writeFileSync(tmpRestorePath, bytes);
+      const migrated = createDatabase(tmpRestorePath);
+      migrated.close();
+
+      box.db.close();
+      fs.rmSync(`${box.dbPath}-wal`, { force: true });
+      fs.rmSync(`${box.dbPath}-shm`, { force: true });
+      fs.renameSync(tmpRestorePath, box.dbPath);
+      box.db = createDatabase(box.dbPath);
+
+      lastRestoreAt = new Date().toISOString();
+      lastError = null;
+      console.log(
+        `[MyTasks] Auto-restored SQLite database (${check.userCount} user(s)) from s3://${options.bucket}/${latestKey} into active runtime.`,
       );
       return true;
     },

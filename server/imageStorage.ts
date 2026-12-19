@@ -139,6 +139,7 @@ export function createAwsS3Transport(config: {
 }): S3Transport {
   const client = new S3Client({
     region: config.region,
+    maxAttempts: 2,
     credentials: {
       accessKeyId: config.accessKeyId,
       secretAccessKey: config.secretAccessKey,
@@ -156,11 +157,15 @@ export function createAwsS3Transport(config: {
           ContentType: contentType,
           CacheControl: cacheControl,
         }),
+        { abortSignal: AbortSignal.timeout(12_000) },
       );
     },
     async getObject({ bucket, key }) {
       try {
-        const res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+        const res = await client.send(
+          new GetObjectCommand({ Bucket: bucket, Key: key }),
+          { abortSignal: AbortSignal.timeout(8_000) },
+        );
         if (!res.Body) return null;
         return await res.Body.transformToByteArray();
       } catch (err) {
@@ -181,7 +186,10 @@ export function createAwsS3Transport(config: {
     },
     async deleteObject({ bucket, key }) {
       try {
-        await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+        await client.send(
+          new DeleteObjectCommand({ Bucket: bucket, Key: key }),
+          { abortSignal: AbortSignal.timeout(8_000) },
+        );
       } catch (err) {
         const name = err instanceof Error ? err.name : '';
         if (name !== 'NoSuchKey') {
